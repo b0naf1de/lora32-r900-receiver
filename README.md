@@ -68,9 +68,9 @@ pio device monitor -b 115200
 At boot you'll see the channel survey; once configured, WiFi/MQTT connect and `R900 DECODE …` lines appear as meters are heard. The OLED shows live status immediately.
 
 ### 4. First-boot setup (the portal)
-On first boot — or whenever you **double-tap the RST button** (press once, then again within ~5 s while the OLED shows the prompt) — the board hosts a Wi-Fi access point named **`R900-Reader-Setup`**.
+On first boot — or whenever you **double-tap the RST button** (press once, then again within ~5 s while the OLED shows the prompt) — the board hosts a Wi-Fi access point named **`R900-Reader-Setup`** (WPA2 password **`r900-setup`**, also shown on the OLED).
 
-1. Join **`R900-Reader-Setup`** with your phone or laptop. A **captive-portal page** should pop up automatically; if it doesn't, open **`http://192.168.4.1/setup`** in a browser.
+1. Join **`R900-Reader-Setup`** (password `r900-setup`) with your phone or laptop. A **captive-portal page** should pop up automatically; if it doesn't, open **`http://192.168.4.1/setup`** in a browser.
 2. On the page:
    - **Wi-Fi** — select your network and enter the password (a *Test connection* button verifies it before you commit).
    - **MQTT** — broker host/port/user/password and the base **topic** (default `r900_meter`). Leave MQTT blank to run **standalone** — decode on the OLED only, no reporting.

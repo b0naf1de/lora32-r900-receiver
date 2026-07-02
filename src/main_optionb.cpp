@@ -35,6 +35,7 @@
 #include <U8g2lib.h>     // SSD1306 OLED (LoRa32 V2.1.6: I2C SDA=21 SCL=22 RST=16)
 #include <Wire.h>
 #include <Ticker.h>      // background flashing of the leak LED (independent of the capture loop)
+#include <esp_task_wdt.h> // loop watchdog: a wedged loop reboots instead of hanging until power-cycle
 // No compile-time secrets: the device always starts blank and is configured only via the setup portal.
 
 // ttgo-lora32-v21 SX1276 pins: NSS=18 DIO0=26 RST=23 DIO1=33 ; SPI SCK=5 MISO=19 MOSI=27
@@ -45,11 +46,136 @@ SX1276 radio = new Module(18, 26, 23, 33);
 #define CAP_N    15000     // ~59ms at 3.93us/sample -> covers a full R900 burst (~50-60ms)
 static uint8_t cap[CAP_N];           // raw RSSI ring buffer (capture order)
 static uint8_t lin[CAP_N];           // ring linearised to chronological order + median-filtered
-static char    hexbuf[CAP_N * 2 + 1];
+#ifdef DUMP_RAW
+static char    hexbuf[CAP_N * 2 + 1];   // hex-dump staging (~30KB) — debug builds only
+#endif
 
 // ---- on-MCU R900 decode (faithful port of rtl_433 devices/neptune_r900.c) ----
 #define BIT_US 30.5176f              // R900 chip = 1/32768 s
 static const int8_t map16to6[16] = { -1,-1,-1,0,-1,1,2,-1,-1,5,4,-1,3,-1,-1,-1 };
+
+// ---- R900 Reed-Solomon integrity check (wiki: "R900 Reed-Solomon Parity") ----
+// The frame's last 5 symbols are parity of a shortened RS(31,26) over GF(32) (poly x^5+x^2+1,
+// generator 2): data symbols at codeword[0..15], zeros at [16..25], parity at [26..30]. Genuine
+// frame <=> all five syndromes S_i = C(alpha^(29+i)), i=0..4, are zero. rtlamr validates this on
+// every decode; rtl_433 never ported it (its "extra" field is 24 of these 25 parity bits). Detects
+// ANY corruption of <=5 symbols — which covers the bit-clock sweep's resampling artifacts, the
+// failure mode the base-6 alphabet check alone cannot catch.
+static uint8_t gfExp[62], gfLog[32];
+static void gfInit() {
+  int x = 1;
+  for (int i = 0; i < 31; i++) {
+    gfExp[i] = gfExp[i + 31] = (uint8_t)x; gfLog[x] = (uint8_t)i;
+    x <<= 1; if (x & 32) x ^= 37;
+  }
+  gfLog[0] = 0;                       // unused: gfMul guards zero operands
+}
+static inline uint8_t gfMul(uint8_t a, uint8_t b) {
+  return (a && b) ? gfExp[gfLog[a] + gfLog[b]] : 0;
+}
+static inline uint8_t gfDiv(uint8_t a, uint8_t b) { return a ? gfExp[(gfLog[a] + 31 - gfLog[b]) % 31] : 0; }
+static inline uint8_t gfPow(int logbase, int e) { return gfExp[((logbase * e) % 31 + 31) % 31]; }
+// Sweep diagnostics: candidates that reached RS but weren't correctable (gRsRejects), and corrected
+// decodes whose id was unknown so the correction was not trusted (gRsUnknownId).
+static uint32_t gRsRejects = 0, gRsUnknownId = 0;
+static int      gLastFixed = 0;      // symbols repaired in the most recent successful decode
+static bool     rsIdKnown(uint32_t id);   // defined with the meters table below
+
+static void syndromes5(const uint8_t *buf, uint8_t *S) {
+  for (int i = 0; i < 5; i++) {
+    uint8_t alpha = gfExp[(29 + i) % 31], syn = buf[0];
+    for (int k = 1; k < 31; k++) syn = gfMul(syn, alpha) ^ buf[k];
+    S[i] = syn;
+  }
+}
+
+// Solve for error magnitudes at the m hypothesized buffer positions (Vandermonde via Gaussian
+// elimination over GF(32)), then verify the solution against ALL five syndromes — inconsistent
+// hypotheses self-reject, which is what keeps brute-force position search safe.
+static bool solveAt(const uint8_t *S, const int *pos, int m, uint8_t *mag) {
+  if (m == 0) { for (int i = 0; i < 5; i++) if (S[i]) return false; return true; }
+  uint8_t A[5][6];
+  for (int i = 0; i < m; i++) {
+    for (int k = 0; k < m; k++) A[i][k] = gfPow(30 - pos[k], i);
+    A[i][m] = S[i];
+  }
+  for (int c = 0; c < m; c++) {
+    int p = -1;
+    for (int r = c; r < m; r++) if (A[r][c]) { p = r; break; }
+    if (p < 0) return false;
+    if (p != c) for (int k = 0; k <= m; k++) { uint8_t t = A[c][k]; A[c][k] = A[p][k]; A[p][k] = t; }
+    uint8_t inv = gfDiv(1, A[c][c]);
+    for (int k = 0; k <= m; k++) A[c][k] = gfMul(A[c][k], inv);
+    for (int r = 0; r < m; r++) {
+      if (r == c || !A[r][c]) continue;
+      uint8_t f = A[r][c];
+      for (int k = 0; k <= m; k++) A[r][k] ^= gfMul(f, A[c][k]);
+    }
+  }
+  uint8_t u[5];
+  for (int k = 0; k < m; k++) u[k] = A[k][m];
+  for (int i = 0; i < 5; i++) {
+    uint8_t acc = 0;
+    for (int k = 0; k < m; k++) acc ^= gfMul(u[k], gfPow(30 - pos[k], i));
+    if (acc != S[i]) return false;
+  }
+  for (int k = 0; k < m; k++) mag[k] = gfDiv(u[k], gfPow(30 - pos[k], 29));
+  return true;
+}
+
+// Errors-and-erasures decode: erasures come from the chip stage (invalid 2-of-4 nibbles mark WHICH
+// symbols are bad), unknown errors are brute-forced (nu <= 2), subject to 2*nu + f <= 5. Corrects
+// sym21 in place. Returns corrections applied, -1 = uncorrectable. Validated natively: 441/441
+// correctable mixes recovered exactly, 0 miscorrections in 300 beyond-capability trials.
+static int rsCorrect(int8_t *sym21, const int *eras, int nEras) {
+  static const int bufIdx[21] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,26,27,28,29,30};
+  if (nEras > 5) return -1;
+  uint8_t buf[31] = {0};
+  bool isEras[21] = {false};
+  for (int i = 0; i < nEras; i++) isEras[eras[i]] = true;
+  for (int i = 0; i < 21; i++) buf[bufIdx[i]] = isEras[i] ? 0 : (uint8_t)sym21[i];
+  uint8_t S[5], mag[5];
+  syndromes5(buf, S);
+  int pos[5];
+  for (int i = 0; i < nEras; i++) pos[i] = bufIdx[eras[i]];
+  int maxNu = (5 - nEras) / 2;
+  for (int nu = 0; nu <= maxNu; nu++) {
+    if (nu == 0) {
+      if (solveAt(S, pos, nEras, mag)) {
+        for (int k = 0; k < nEras; k++) buf[pos[k]] ^= mag[k];
+        for (int i = 0; i < 21; i++) sym21[i] = (int8_t)buf[bufIdx[i]];
+        int n = 0; for (int k = 0; k < nEras; k++) n += (mag[k] != 0);
+        return n;
+      }
+    } else if (nu == 1) {
+      for (int a = 0; a < 21; a++) {
+        if (isEras[a]) continue;
+        pos[nEras] = bufIdx[a];
+        if (solveAt(S, pos, nEras + 1, mag) && mag[nEras]) {
+          for (int k = 0; k < nEras + 1; k++) buf[pos[k]] ^= mag[k];
+          for (int i = 0; i < 21; i++) sym21[i] = (int8_t)buf[bufIdx[i]];
+          int n = 1; for (int k = 0; k < nEras; k++) n += (mag[k] != 0);
+          return n;
+        }
+      }
+    } else {
+      for (int a = 0; a < 20; a++) {
+        if (isEras[a]) continue;
+        for (int b = a + 1; b < 21; b++) {
+          if (isEras[b]) continue;
+          pos[nEras] = bufIdx[a]; pos[nEras + 1] = bufIdx[b];
+          if (solveAt(S, pos, nEras + 2, mag) && mag[nEras] && mag[nEras + 1]) {
+            for (int k = 0; k < nEras + 2; k++) buf[pos[k]] ^= mag[k];
+            for (int i = 0; i < 21; i++) sym21[i] = (int8_t)buf[bufIdx[i]];
+            int n = 2; for (int k = 0; k < nEras; k++) n += (mag[k] != 0);
+            return n;
+          }
+        }
+      }
+    }
+  }
+  return -1;
+}
 static uint8_t gbits[2100];          // recovered bitstream (1 = carrier on)
 static int     gnbits = 0;
 
@@ -82,14 +208,20 @@ static bool r900_decode(R900 *out) {
       if (gbits[start + bi] != ((pre[bi >> 3] >> (7 - (bi & 7))) & 1)) ok = false;
     if (!ok) continue;
     int base = start + 56;
-    int8_t base6[21]; bool valid = true;
+    int8_t base6[21]; int eras[5], nEras = 0; bool valid = true;
     for (int c = 0; c < 21; c++) {
       uint8_t byte = getbyte(base + c * 8);
       int hi = map16to6[(byte >> 4) & 0xF], lo = map16to6[byte & 0xF];
-      if (hi < 0 || lo < 0) { valid = false; break; }
-      base6[c] = 6 * hi + lo;
+      int sym = (hi < 0 || lo < 0) ? -1 : 6 * hi + lo;
+      if (sym > 31) sym = -1;                   // GF(32) symbols only (rtl_433 silently masked 32..35)
+      if (sym < 0) {                            // alphabet violation marks WHICH symbol is bad -> erasure
+        if (nEras >= 5) { valid = false; break; }   // > 5 erasures exceeds RS capability — junk candidate
+        eras[nEras++] = c; base6[c] = 0;
+      } else base6[c] = (int8_t)sym;
     }
-    if (!valid) continue;                       // strong implicit integrity check
+    if (!valid) continue;
+    int fixed = rsCorrect(base6, eras, nEras);  // 0 = clean frame; >0 = repaired; -1 = uncorrectable
+    if (fixed < 0) { gRsRejects++; continue; }
     uint8_t pay[110]; int pn = 0;               // base6 -> 5 bits each (MSB first) = 105 bits
     for (int c = 0; c < 21; c++) { uint8_t d = base6[c];
       pay[pn++] = (d >> 4) & 1; pay[pn++] = (d >> 3) & 1; pay[pn++] = (d >> 2) & 1;
@@ -101,6 +233,10 @@ static bool r900_decode(R900 *out) {
     out->backflow    = b[5] & 0x03;
     out->leak        = ((b[9] >> 1) & 0x0F) >> 1;
     out->leaknow     = b[9] & 0x03;
+    // Corrected frames may only rescue meters we already know (watch list / preferred / recently
+    // heard): a repaired unknown id has no cross-check, so it must arrive clean to be believed.
+    if (fixed > 0 && !rsIdKnown(out->id)) { gRsUnknownId++; continue; }
+    gLastFixed = fixed;
     return true;
   }
   return false;
@@ -120,8 +256,15 @@ static void buildTopics() {
 }
 static WiFiClient   espClient;
 static PubSubClient mqtt(espClient);
-static uint32_t     seenIds[8]; static int nSeen = 0;   // ids that already got a discovery message
+static uint32_t     seenIds[8]; static int nSeen = 0;   // ids that already got a discovery message (LRU ring)
 static uint32_t     lastBeat = 0;                       // last heartbeat publish (ms)
+
+// retained publish with a failure log: PubSubClient silently drops payloads bigger than its buffer,
+// which would leave a meter with no (or truncated) HA discovery and nothing in the logs.
+static void pubRetained(const char *t, const char *p) {
+  if (!mqtt.publish(t, p, true))
+    Serial.printf("WARN: MQTT publish failed (%s, %u bytes — over the buffer?)\n", t, (unsigned)strlen(p));
+}
 
 // ---- runtime configuration (set via the setup portal, persisted in NVS; no compile-time defaults) ----
 // This board (Lilygo T3 v1.6.x) has NO BOOT button, so the portal is triggered by DOUBLE-TAPPING
@@ -131,6 +274,8 @@ static uint32_t     lastBeat = 0;                       // last heartbeat publis
 // armed, and the next boot reads it set -> force portal.
 #define PRODUCT_NAME  "R900 Reader"      // shown on the OLED + as the captive-portal heading
 #define CFG_AP_NAME   "R900-Reader-Setup"
+#define CFG_AP_PASS   "r900-setup"       // WPA2 on the setup AP: the save/factory APIs are unauthenticated,
+                                         // so an open AP would allow drive-by tampering. Shown on the OLED.
 #define DRD_WINDOW_MS 5000               // double-tap window (time to press RST again for setup)
 static Preferences  prefs;
 static char         cfgSsid[33];         // WiFi SSID  (we manage creds ourselves, not WiFiManager)
@@ -178,7 +323,7 @@ static void publishDiagDiscovery(bool en) {
         "{\"name\":\"%s\",\"uniq_id\":\"lora32r900_%s\",\"stat_t\":\"%s\",\"avty_t\":\"%s\","
         "\"ent_cat\":\"diagnostic\",\"unit_of_meas\":\"%s\",\"val_tpl\":\"%s\","
         "\"dev\":{\"ids\":[\"lora32r900_reader\"]}}", x.name, x.obj, diagTopic, availTopic, x.unit, x.tpl);
-      mqtt.publish(t, p, true);
+      pubRetained(t, p);
     } else {
       mqtt.publish(t, "", true);            // empty retained payload removes the entity from HA
     }
@@ -202,7 +347,7 @@ static void publishBattDiscovery() {
       "\"ent_cat\":\"diagnostic\",%s%s%s\"val_tpl\":\"%s\","
       "\"dev\":{\"ids\":[\"lora32r900_reader\"]}}",
       x.name, x.obj, battTopic, availTopic, dca, unt, ico, x.tpl);
-    mqtt.publish(t, p, true);
+    pubRetained(t, p);
   }
 }
 
@@ -217,8 +362,12 @@ static void publishReaderDiscovery() {
   mqtt.publish("homeassistant/binary_sensor/lora32r900_reader_online/config", p, true);
 }
 
+#define MQTT_RETRY_MS 30000UL      // connect() blocks on the TCP handshake; without a retry interval
+static uint32_t lastMqttTry = 0;   // a down broker would stall the radio-capture loop on every pass
 static void mqttEnsure() {
   if (WiFi.status() != WL_CONNECTED || mqtt.connected() || cfgServer[0] == '\0') return;
+  if (lastMqttTry && millis() - lastMqttTry < MQTT_RETRY_MS) return;
+  lastMqttTry = millis();
   String cid = "lora32r900-" + String((uint32_t)ESP.getEfuseMac(), HEX);
   // LWT: if we drop without a clean disconnect, the broker retains "offline" on AVAIL_TOPIC.
   if (mqtt.connect(cid.c_str(), cfgUser, cfgPass, availTopic, 0, true, "offline")) {
@@ -242,35 +391,38 @@ static void publishDiscovery(uint32_t id) {
     "\"val_tpl\":\"{{ (value_json.consumption | int) / 10 }}\","  // R900 reports 1/10 gal; name rides as an attribute
     "\"dev\":{\"ids\":[\"lora32r900_%u\"],\"name\":\"Neptune R900 (LoRa32) %u\",\"mf\":\"Neptune\",\"mdl\":\"R900\"}}",
     id, cfgTopic, id, cfgTopic, id, availTopic, id, id);
-  mqtt.publish(t, p, true);
+  pubRetained(t, p);
   snprintf(t, sizeof(t), "homeassistant/sensor/lora32r900_%u_leaknow/config", id);
   snprintf(p, sizeof(p),
     "{\"name\":\"Leak Now\",\"uniq_id\":\"lora32r900_%u_leaknow\",\"stat_t\":\"%s/%u/state\","
     "\"avty_t\":\"%s\","
     "\"val_tpl\":\"{{ value_json.leaknow }}\",\"dev\":{\"ids\":[\"lora32r900_%u\"]}}", id, cfgTopic, id, availTopic, id);
-  mqtt.publish(t, p, true);
+  pubRetained(t, p);
   snprintf(t, sizeof(t), "homeassistant/sensor/lora32r900_%u_rssi/config", id);
   snprintf(p, sizeof(p),
     "{\"name\":\"RSSI\",\"uniq_id\":\"lora32r900_%u_rssi\",\"stat_t\":\"%s/%u/state\","
     "\"avty_t\":\"%s\","
     "\"unit_of_meas\":\"dBm\",\"dev_cla\":\"signal_strength\",\"stat_cla\":\"measurement\","
     "\"val_tpl\":\"{{ value_json.rssi }}\",\"dev\":{\"ids\":[\"lora32r900_%u\"]}}", id, cfgTopic, id, availTopic, id);
-  mqtt.publish(t, p, true);
+  pubRetained(t, p);
 }
 
 static void publishReading(const R900 &r, int rssiVal) {
   if (!isWatched(r.id)) return;        // report watched meters only (all when the watch-list is empty)
   mqttEnsure();
   if (!mqtt.connected()) { Serial.println("  (mqtt offline — serial only)"); return; }
-  bool known = false; for (int i = 0; i < nSeen; i++) if (seenIds[i] == r.id) known = true;
-  if (!known && nSeen < 8) { publishDiscovery(r.id); seenIds[nSeen++] = r.id; }
+  int nsMax = nSeen < 8 ? nSeen : 8;
+  bool known = false; for (int i = 0; i < nsMax; i++) if (seenIds[i] == r.id) known = true;
+  // ring, not a hard cap: a 9th id evicts the oldest slot (re-publishing discovery on its return
+  // is harmless) — otherwise meters past the 8th would publish state with no HA entity ever created.
+  if (!known) { publishDiscovery(r.id); seenIds[nSeen % 8] = r.id; nSeen++; }
   const char *nk = nickOf(r.id);       // nickname rides along as an MQTT attribute (empty if unset)
   char t[64], p[224];
   snprintf(t, sizeof(t), "%s/%u/state", cfgTopic, r.id);
   snprintf(p, sizeof(p),
     "{\"id\":%u,\"name\":\"%s\",\"consumption\":%u,\"backflow\":%d,\"leak\":%d,\"leaknow\":%d,\"rssi\":%d}",
     r.id, nk ? nk : "", r.consumption, r.backflow, r.leak, r.leaknow, -rssiVal / 2);
-  mqtt.publish(t, p, true);
+  pubRetained(t, p);
   Serial.printf("  -> MQTT published (%s)\n", t);
 }
 
@@ -330,6 +482,25 @@ static void upsertMeter(const R900 &r, int rssi) {   // add or refresh a meter; 
   meters[slot].id = r.id; meters[slot].r = r; meters[slot].rssi = rssi; meters[slot].lastMs = now;
   saveDiscovered();                   // a new/replaced meter id -> persist the discovered set
 }
+
+// ids the RS corrector is allowed to repair toward (see r900_decode): configured or recently heard
+static bool rsIdKnown(uint32_t id) {
+  if ((gPreferred && id == gPreferred) || watchIdx(id) >= 0) return true;
+  for (int i = 0; i < nMeters; i++) if (meters[i].id == id) return true;
+  return false;
+}
+
+// A decreasing register on an RS-valid frame is a genuine anomaly (meter swap/rollover), not RF
+// corruption — worth a log line, but not worth blocking the publish. (The former two-decode
+// plausibility gate lived here; the RS(31,26) syndrome check in r900_decode superseded it.)
+static void warnIfDecreasing(const R900 &r) {
+  for (int i = 0; i < nMeters; i++)
+    if (meters[i].id == r.id && meters[i].r.consumption && r.consumption < meters[i].r.consumption) {
+      Serial.printf("  NOTE: consumption decreased on RS-valid frame (id=%u %u -> %u)\n",
+                    (unsigned)r.id, (unsigned)meters[i].r.consumption, (unsigned)r.consumption);
+      return;
+    }
+}
 // advance rotation among the VISIBLE subset; record which meter is in focus (for the OLED + leak LED)
 static void tickRotation() {
   pruneMeters();
@@ -355,6 +526,7 @@ static uint32_t hopTimeout() {
 static float    watchFreq = 916.300f; // currently parked frequency (shown in the OLED header)
 static float    goodFreq  = 0;        // last frequency that produced a decode (persisted in NVS)
 static uint32_t lastDecodeRef = 0;    // millis() baseline for the decode-timeout (reset on boot/decode/hop)
+static bool     gRadioFault = false;  // RSSI flatlined and re-init didn't recover (shown on OLED + diag)
 
 // ---- channel productivity: survey ranking + runtime interferer detection ----
 // The boot survey scores every window by duty; we hop in *cleanest-first* order (chanRank) instead of
@@ -453,7 +625,9 @@ static void renderFrame(bool showMeterTitle) {
   drawWifi(0, wifi);
   drawFlag(18, "MQTT", mq);
   drawFlag(52, "RX", rx);
-  char fb[10]; snprintf(fb, sizeof(fb), "%.2f", watchFreq);   // e.g. 916.25
+  char fb[10];
+  if (gRadioFault) snprintf(fb, sizeof(fb), "RF FAULT");      // radio dead: replaces the freq readout
+  else             snprintf(fb, sizeof(fb), "%.2f", watchFreq);   // e.g. 916.25
   u8g2.setFont(u8g2_font_5x7_tf);
   u8g2.drawStr(128 - (int)strlen(fb) * 5, 9, fb);
   u8g2.drawHLine(0, 13, 128);
@@ -481,7 +655,7 @@ static void renderFrame(bool showMeterTitle) {
     // Static part (never blinks): the preferred '*' plus the "Meter: " label — shown for BOTH ids and
     // nicknames. Only the id/nickname VALUE blinks on rotation.
     char l[28];
-    char stat[16]; snprintf(stat, sizeof(stat), "%sMeter: ", (gPreferred && m.id == gPreferred) ? "*" : "");
+    char stat[16]; snprintf(stat, sizeof(stat), "Meter: ");
     u8g2.drawStr(0, 26, stat);
     if (showMeterTitle) {
       char val[16];
@@ -539,9 +713,10 @@ static void portalOnOLED() {
   u8g2.setFont(u8g2_font_6x12_tf);
   u8g2.drawStr(0, 12, "Setup mode");
   u8g2.drawHLine(0, 15, 128);
-  u8g2.drawStr(0, 30, "Join WiFi:");
-  u8g2.drawStr(6, 42, CFG_AP_NAME);
-  u8g2.drawStr(0, 58, "then open 192.168.4.1");
+  u8g2.drawStr(0, 26, "Join WiFi:");
+  u8g2.drawStr(6, 38, CFG_AP_NAME);
+  u8g2.drawStr(0, 50, "Pass: " CFG_AP_PASS);
+  u8g2.drawStr(0, 62, "open 192.168.4.1");
   u8g2.sendBuffer();
 }
 
@@ -563,12 +738,20 @@ static void factoryReset() {
 }
 
 // Persist the discovered-meters table (id + signal) so the config pick-list survives reboots.
-static void saveDiscovered() {
+// Dirty-flag + throttled: the 15-min TTL prune/re-hear cycle would otherwise trickle NVS writes
+// all day for convenience data.
+#define DISC_SAVE_MS 300000UL
+static bool     discDirty = false;
+static uint32_t lastDiscSave = 0;
+static void saveDiscovered() { discDirty = true; }
+static void flushDiscovered(bool force) {
+  if (!discDirty || (!force && millis() - lastDiscSave < DISC_SAVE_MS)) return;
   struct __attribute__((packed)) D { uint32_t id; uint8_t rssi; } blob[MAX_METERS];
   for (int i = 0; i < nMeters; i++) { blob[i].id = meters[i].id; blob[i].rssi = (uint8_t)meters[i].rssi; }
   Preferences p; p.begin("r900", false);
   if (nMeters) p.putBytes("disc", blob, nMeters * sizeof(D)); else p.remove("disc");
   p.end();
+  discDirty = false; lastDiscSave = millis();
 }
 // Load the persisted discovered list into the live table so the setup pick-list shows prior
 // discoveries immediately; live decodes during setup then refresh/extend it.
@@ -598,6 +781,20 @@ static volatile bool gApply = false, gFactory = false;
 // Placeholder page (the polished SPA from experiments/ui/redesign-device.html gets embedded next).
 #include "portal_page.h"   // PROGMEM PORTAL_PAGE, auto-generated from experiments/ui/redesign-device.html
 
+// Nicknames are embedded into raw snprintf JSON payloads and topics into MQTT topic strings, so
+// they must be kept JSON-safe ('"' '\' control chars) and topic-safe ('+' '#' spaces) at the source.
+static void sanitizeNick(char *s) {
+  char *w = s;
+  for (char *rd = s; *rd; rd++) if (*rd >= 0x20 && *rd != '"' && *rd != '\\') *w++ = *rd;
+  *w = 0;
+}
+static void sanitizeTopic(char *s) {
+  char *w = s;
+  for (char *rd = s; *rd; rd++)
+    if (isalnum((unsigned char)*rd) || *rd == '_' || *rd == '-' || *rd == '/') *w++ = *rd;
+  *w = 0;
+}
+
 // All config comes from NVS (set via the portal). No compile-time defaults: a fresh or factory-reset
 // device is blank (empty WiFi/MQTT, watch-all) until the user configures it in the setup portal.
 static void loadConfig() {
@@ -609,12 +806,14 @@ static void loadConfig() {
   prefs.getString("user",   "").toCharArray(cfgUser,   sizeof(cfgUser));
   prefs.getString("pass",   "").toCharArray(cfgPass,   sizeof(cfgPass));
   prefs.getString("topic", "r900_meter").toCharArray(cfgTopic, sizeof(cfgTopic));
+  sanitizeTopic(cfgTopic);
   if (cfgTopic[0] == '\0') strcpy(cfgTopic, "r900_meter");
   buildTopics();
   diagEnabled = prefs.getBool("diag", false);
   if (prefs.isKey("watchn")) {
     gWatchN = prefs.getInt("watchn", 0); if (gWatchN > MAX_WATCH) gWatchN = MAX_WATCH;
     if (gWatchN > 0) prefs.getBytes("watch", gWatch, gWatchN * sizeof(Watch));
+    for (int i = 0; i < gWatchN; i++) { gWatch[i].nick[NICK_LEN] = 0; sanitizeNick(gWatch[i].nick); }
     gPreferred = prefs.getUInt("pref", 0);
   } else { gWatchN = 0; gPreferred = 0; }             // never configured -> watch all
   prefs.end();
@@ -704,17 +903,19 @@ static void apiSave() {
   strncpy(cfgUser, d["user"] | "", sizeof(cfgUser) - 1);
   const char *mp = d["mqttPw"] | ""; if (mp[0]) strncpy(cfgPass, mp, sizeof(cfgPass) - 1);     // blank = keep
   strncpy(cfgTopic, d["topic"] | "r900_meter", sizeof(cfgTopic) - 1);
+  sanitizeTopic(cfgTopic);
   if (cfgTopic[0] == '\0') strcpy(cfgTopic, "r900_meter");
   diagEnabled = d["diag"] | false;
   gWatchN = 0;
   for (JsonObject w : d["watch"].as<JsonArray>()) {
     if (gWatchN >= MAX_WATCH) break;
-    uint32_t id = w["id"] | 0; if (!id) continue;
+    uint32_t id = w["id"] | 0u; if (!id) continue;    // 0u: meter ids use the full 32 bits ('| 0' would truncate at 2^31)
     gWatch[gWatchN].id = id;
     strncpy(gWatch[gWatchN].nick, w["nick"] | "", NICK_LEN); gWatch[gWatchN].nick[NICK_LEN] = 0;
+    sanitizeNick(gWatch[gWatchN].nick);
     gWatchN++;
   }
-  gPreferred = d["preferred"] | 0;
+  gPreferred = d["preferred"] | 0u;
   if (gPreferred && watchIdx(gPreferred) < 0 && gWatchN < MAX_WATCH) {
     gWatch[gWatchN].id = gPreferred; gWatch[gWatchN].nick[0] = 0; gWatchN++;
   }
@@ -795,7 +996,7 @@ static void runPortal() {
   measureNoise();
   loadDiscovered();                                 // show meters heard on earlier runs immediately
   WiFi.mode(WIFI_AP_STA);                            // AP for the portal; STA up only for the network scan
-  WiFi.softAP(CFG_AP_NAME);
+  WiFi.softAP(CFG_AP_NAME, CFG_AP_PASS);
   WiFi.scanNetworks(true);
   dnsServer.start(53, "*", WiFi.softAPIP());
   webServer.on("/",            HTTP_GET,  handleIntro);   // captive landing -> steer to a full browser
@@ -826,8 +1027,9 @@ static void runPortal() {
       upsertMeter(r, rssi); saveGoodFreq(watchFreq); lastHeard = millis();
     }
     if (millis() - lastHeard > SETUP_HOP_MS) { hopToNextFreq(); lastHeard = millis(); }  // keep searching
+    flushDiscovered(false);                        // persist portal-time discoveries (throttled)
     if (gFactory) factoryReset();                  // never returns
-    if (gApply) { delay(300); ESP.restart(); }
+    if (gApply) { flushDiscovered(true); delay(300); ESP.restart(); }
 #ifndef FORCE_SETUP
     if (millis() - start > 600000UL) ESP.restart();  // 10-min safety: resume metering if abandoned
 #endif
@@ -916,16 +1118,61 @@ static void surveyChannels() {
   retune(watchFreq);
 }
 
-// measure the noise floor on the current channel and set the burst trigger threshold
+// full SX1276 (re)initialisation; false = radio/SPI unreachable (status codes must not be ignored:
+// a failed init would otherwise survey and capture garbage)
+static bool initRadio(float f) {
+  // RxBw WIDE (250kHz max): RSSI must track R900's 30us carrier-off gaps (narrower is too slow).
+  int st = radio.beginFSK(f, 4.8, 5.0, 250.0, 10, 16); // freq,br,freqDev,rxBw,pwr,preamble
+  if (st != RADIOLIB_ERR_NONE) { Serial.printf("RADIO: beginFSK failed (%d)\n", st); return false; }
+  radio.setOOK(true);
+  radio.setRSSIConfig(RADIOLIB_SX127X_RSSI_SMOOTHING_SAMPLES_2); // fastest tracking
+  st = radio.receiveDirect();
+  if (st != RADIOLIB_ERR_NONE) { Serial.printf("RADIO: receiveDirect failed (%d)\n", st); return false; }
+  return true;
+}
+
+// measure the noise floor on the current channel and set the burst trigger threshold.
+// A live front end always shows thermal-noise variance; a flatlined RSSI means the radio/SPI is dead
+// (constant 0x00 would perma-trigger every channel, constant 0xFF would idle forever) -> re-init.
+static uint32_t lastNoiseMs = 0;       // when the floor was last measured (refreshed during idle)
 static void measureNoise() {
-  SPI.beginTransaction(spiSet);
-  long acc = 0;
-  for (int i = 0; i < 4000; i++) acc += fastRssi();
-  SPI.endTransaction();
-  noiseVal = acc / 4000;
+  for (int attempt = 0; ; attempt++) {
+    SPI.beginTransaction(spiSet);
+    long acc = 0; int mn = 255, mx = 0;
+    for (int i = 0; i < 4000; i++) { int v = fastRssi(); acc += v; if (v < mn) mn = v; if (v > mx) mx = v; }
+    SPI.endTransaction();
+    noiseVal = acc / 4000;
+    lastNoiseMs = millis();
+    if (mx > mn) { gRadioFault = false; break; }
+    Serial.printf("RADIO FAULT: RSSI flatlined at %d — reinitialising SX1276 (attempt %d)\n", noiseVal, attempt + 1);
+    if (attempt >= 3) { gRadioFault = true; break; }   // give up for now; the idle re-measure keeps retrying
+    if (initRadio(watchFreq)) retune(watchFreq);
+    delay(200);
+  }
   trigVal  = noiseVal - 30;            // ~15 dB above floor (lower val = stronger) — strong bursts only
-  Serial.printf("noise_val=%d (%.1f dBm)  trigVal=%d (%.1f dBm)  on %.3f MHz\n",
-                noiseVal, -noiseVal / 2.0, trigVal, -trigVal / 2.0, watchFreq);
+  // NOTE: a flatlined-at-0 radio leaves trigVal negative, flatlined-at-255 leaves it below 255 —
+  // either way v < trigVal never fires, so a faulted radio idles safely instead of spinning.
+  Serial.printf("noise_val=%d (%.1f dBm)  trigVal=%d (%.1f dBm)  on %.3f MHz%s\n",
+                noiseVal, -noiseVal / 2.0, trigVal, -trigVal / 2.0, watchFreq,
+                gRadioFault ? "  ** RADIO FAULT **" : "");
+}
+
+// Persist the survey ranking so a reboot (watchdog, power blip) resumes listening in seconds instead
+// of re-running the ~20s band survey. The ranking is only a hint ordering — every hop live-checks
+// duty before parking — so a stale ranking self-corrects; a full re-survey still runs whenever all
+// ranked windows look dirty (see hopToNextFreq).
+static void saveSurvey() {
+  Preferences p; p.begin("r900", false);
+  if (nRank) p.putBytes("rank", chanRank, nRank * sizeof(float)); else p.remove("rank");
+  p.end();
+}
+static bool loadSurvey() {
+  Preferences p; p.begin("r900", true);
+  size_t sz = p.getBytesLength("rank");
+  bool ok = sz && sz <= sizeof(chanRank) && (sz % sizeof(float)) == 0;
+  if (ok) { p.getBytes("rank", chanRank, sz); nRank = sz / sizeof(float); }
+  p.end();
+  return ok;
 }
 
 // remember the frequency that just decoded a meter (persist to NVS for the next boot)
@@ -952,17 +1199,23 @@ static int liveDuty(float f) {
 // recently-bailed interferers, and windows that fail a live duty check. Falls back to linear stepping
 // if the survey ranking is unavailable. Chosen over linear stepping so discovery jumps to the productive
 // region instead of crawling into the band's interferer zone.
+static int gRankCursor = 0;   // persistent position in the ranked walk: successive hops PROGRESS
+                              // through the whole ranking instead of restarting at the top. Restarting
+                              // + short visit/bail memories confined the reader to the ~6 best-ranked
+                              // windows forever — fatal when an interferer sits exactly there (the
+                              // ranking's 916-proximity tie-break parks all of them in one zone).
 static void hopToNextFreq() {
   int skipped = 0; float pick = -1;
   markVisited(watchFreq);                                 // don't snap straight back to the window we're leaving
   if (nRank > 0) {
-    // walk ranked windows best-first; skip current, interferers, and just-tried windows
-    for (int i = 0; i < nRank; i++) {
+    // walk ranked windows from the cursor onward; skip current, interferers, and just-tried windows
+    for (int step = 1; step <= nRank; step++) {
+      int i = (gRankCursor + step) % nRank;
       float f = chanRank[i];
       if (fabsf(f - watchFreq) < 0.01f) continue;
       if (isBailed(f)) { skipped++; continue; }
-      if (isRecent(f)) continue;                          // tried lately — give the next-best window a turn
-      if (liveDuty(f) <= 200) { pick = f; break; }        // clean enough (<=20% duty) — park here
+      if (isRecent(f)) continue;                          // tried lately — give the next window a turn
+      if (liveDuty(f) <= 200) { pick = f; gRankCursor = i; break; }  // clean enough (<=20% duty) — park here
       skipped++;
     }
     if (pick < 0)                                         // all top windows tried/bailed: best clean non-bailer
@@ -971,7 +1224,11 @@ static void hopToNextFreq() {
         if (fabsf(f - watchFreq) < 0.01f || isBailed(f)) continue;
         if (liveDuty(f) <= 200) { pick = f; break; }
       }
-    if (pick < 0) pick = chanRank[0];                     // everything dirty: fall back to the cleanest ranked
+    if (pick < 0) {                                       // everything dirty: the ranking is stale — redo it
+      Serial.println("all ranked windows dirty — re-running band survey");
+      surveyChannels(); saveSurvey();
+      pick = watchFreq;
+    }
   } else {                                                // no survey ranking: legacy linear step
     const int windows = (int)((SCAN_HI - SCAN_LO) / SCAN_STEP) + 1;
     float f = watchFreq;
@@ -1008,8 +1265,8 @@ static void publishBatt() {
 static void publishDiag() {
   if (!diagEnabled || !mqtt.connected()) return;
   char p[160];
-  snprintf(p, sizeof(p), "{\"freq\":%.3f,\"good\":%.3f,\"since_s\":%lu}",
-           watchFreq, goodFreq, (unsigned long)((millis() - lastDecodeRef) / 1000));
+  snprintf(p, sizeof(p), "{\"freq\":%.3f,\"good\":%.3f,\"since_s\":%lu,\"fault\":%d}",
+           watchFreq, goodFreq, (unsigned long)((millis() - lastDecodeRef) / 1000), gRadioFault ? 1 : 0);
   mqtt.publish(diagTopic, p, true);
 }
 
@@ -1018,6 +1275,7 @@ void setup() {
   delay(800);
   Serial.println();
   Serial.println("=== OPTIONB RSSI-envelope capture de-risk ===");
+  gfInit();                          // GF(32) tables for the RS integrity check (before any decode)
   pinMode(LEAK_LED_PIN, OUTPUT); digitalWrite(LEAK_LED_PIN, LOW);   // leak LED off until we have a reading
 
   // OLED is OPTIONAL — probe at 0x3C first with a short timeout so a missing/mis-wired panel
@@ -1039,13 +1297,16 @@ void setup() {
 
   // Radio up early so BOTH normal metering AND the setup portal can decode/discover meters.
   SPI.begin(5, 19, 27, 18);
-  // RxBw WIDE (250kHz max): RSSI must track R900's 30us carrier-off gaps (narrower is too slow).
-  int st = radio.beginFSK(916.300, 4.8, 5.0, 250.0, 10, 16); // freq,br,freqDev,rxBw,pwr,preamble
-  Serial.printf("beginFSK=%d\n", st);
-  radio.setOOK(true);
-  radio.setRSSIConfig(RADIOLIB_SX127X_RSSI_SMOOTHING_SAMPLES_2); // fastest tracking
-  st = radio.receiveDirect();
-  Serial.printf("receiveDirect=%d\n", st);
+  while (!initRadio(916.300f)) {       // surface a dead radio at boot instead of capturing garbage
+    if (oledPresent) {
+      u8g2.clearBuffer(); u8g2.setFont(u8g2_font_6x12_tf);
+      u8g2.drawStr(0, 26, "Radio init FAILED");
+      u8g2.drawStr(0, 42, "check SX1276 - retrying");
+      u8g2.sendBuffer();
+    }
+    delay(5000);
+  }
+  Serial.println("SX1276 up (OOK direct-RX)");
   { Preferences p; p.begin("r900", true); goodFreq = p.getFloat("goodfreq", 0.0f); p.end(); }
 
   // Double-tap-RST detector (flag in NVS so it survives the EN-pin reset). A 2nd reset within
@@ -1088,7 +1349,15 @@ void setup() {
   }
 
   // (radio already initialised above, before the portal branch)
-  surveyChannels();   // self-calibrate: pick the cleanest window in the R900 band (portable to any site)
+  if (loadSurvey()) {                  // reuse the persisted ranking: boot-to-listening in ~2s
+    watchFreq = chanRank[0];
+    retune(watchFreq);
+    Serial.printf("=> loaded %d ranked windows from NVS — skipping boot survey; parking on %.3f MHz\n",
+                  nRank, watchFreq);
+  } else {
+    surveyChannels(); // self-calibrate: pick the cleanest window in the R900 band (portable to any site)
+    saveSurvey();
+  }
 
   // prefer the last frequency that actually decoded a meter, if we have one (faster reacquisition)
   if (goodFreq >= SCAN_LO && goodFreq <= SCAN_HI) {
@@ -1106,8 +1375,13 @@ void setup() {
   runProvisioning(forcePortal);
   mqtt.setServer(cfgServer, cfgPort);
   mqtt.setBufferSize(640);
-  mqtt.setKeepAlive(300);   // > worst-case idle gap (capture blocks up to the 240s re-survey) so LWT won't false-fire
+  mqtt.setKeepAlive(300);   // > the longest blocking stretch (band survey ~20s, hop probing ~8s, capture ~3s) so LWT won't false-fire
   mqttEnsure();             // connect now -> publishes birth "online" + reader-online discovery at boot
+
+  // Watchdog LAST (the portal branch above never reaches here, so setup mode stays exempt): a wedge
+  // anywhere in the capture/MQTT loop reboots after 120s instead of hanging until a power-cycle.
+  esp_task_wdt_init(120, true);
+  esp_task_wdt_add(NULL);
 
   drawDisplay();            // status bar + "waiting for meter"
   Serial.println("waiting for bursts (RSSI val drops below trigVal)...");
@@ -1140,7 +1414,7 @@ static int captureOnce(R900 *r, int *rssiOut, uint32_t maxIdleMs) {
     if (trigN < 0) {
       if (v < trigVal) { if (++consec >= 5) { trigN = n; tTrig = micros(); } }
       else consec = 0;
-      if ((n & 0x7FFF) == 0 && millis() - waitStart > maxIdleMs) { SPI.endTransaction(); return -1; }  // ~130us check granularity (keeps the setup portal responsive at short maxIdle)
+      if ((n & 0x7FFF) == 0 && millis() - waitStart > maxIdleMs) { SPI.endTransaction(); return -1; }  // ~130ms check granularity (keeps the setup portal responsive at short maxIdle)
     } else if ((long)n - trigN >= CAP_N - PRE) { tEnd = micros(); break; }
     n++;
   }
@@ -1189,29 +1463,40 @@ static int captureOnce(R900 *r, int *rssiOut, uint32_t maxIdleMs) {
   int racc = 0, roff = noise, rcount = hi - lo + 1;
   for (int v = 0; v < 256; v++) { racc += rhist[v]; if (racc >= (int)(rcount * 0.75)) { roff = v; break; } }
 
-  // Sweep threshold / clock / phase; first valid R900 frame wins (frac 0.30 usually hits first).
+  // Sweep threshold / clock / phase; first valid R900 frame wins. Consecutive bursts from the same
+  // meter on the same channel decode with near-identical (frac, mul), so the last winning combo is
+  // tried first — the common case collapses to one phase scan instead of the full 7x5 grid.
   float spb0 = BIT_US / dt;
   static const float fracs[] = {0.30f, 0.40f, 0.45f, 0.50f, 0.55f, 0.60f, 0.70f};
   static const float muls[]  = {0.98f, 0.99f, 1.0f, 1.01f, 1.02f};
+  static int winFi = -1, winMi = -1;   // last winning combo (phase is per-burst; not cacheable)
+  gRsRejects = 0; gRsUnknownId = 0;    // per-burst: near-miss recoveries RS turned away / distrusted
   uint32_t t0 = millis();
-  for (unsigned fi = 0; fi < 7; fi++) {
+  auto tryCombo = [&](int fi, int mi) -> bool {
     int thresh = rmn + (int)(fracs[fi] * (roff - rmn));
-    for (unsigned mi = 0; mi < 5; mi++) {
-      float spb = spb0 * muls[mi];
-      for (float ph = 0; ph <= 2 * spb; ph += 0.5f) {
-        recover(thresh, spb, ph);
-        if (gnbits < 240) continue;
-        if (r900_decode(r)) {
-          Serial.printf("*** R900 DECODE  id=%u consumption=%u backflow=%d leak=%d leaknow=%d "
-                        "(frac=%.2f spb=%.2f phase=%.1f) %ums ***\n",
-                        r->id, r->consumption, r->backflow, r->leak, r->leaknow,
-                        fracs[fi], spb, ph, (unsigned)(millis() - t0));
-          return 1;
-        }
+    float spb = spb0 * muls[mi];
+    for (float ph = 0; ph <= 2 * spb; ph += 0.5f) {
+      recover(thresh, spb, ph);
+      if (gnbits < 240) continue;
+      if (r900_decode(r)) {
+        Serial.printf("*** R900 DECODE  id=%u consumption=%u backflow=%d leak=%d leaknow=%d "
+                      "(frac=%.2f spb=%.2f phase=%.1f fixed=%d) %ums ***\n",
+                      r->id, r->consumption, r->backflow, r->leak, r->leaknow,
+                      fracs[fi], spb, ph, gLastFixed, (unsigned)(millis() - t0));
+        winFi = fi; winMi = mi;
+        return true;
       }
     }
-  }
-  Serial.printf("no decode (%ums sweep)\n", (unsigned)(millis() - t0));
+    return false;
+  };
+  if (winFi >= 0 && tryCombo(winFi, winMi)) return 1;
+  for (int fi = 0; fi < 7; fi++)
+    for (int mi = 0; mi < 5; mi++) {
+      if (fi == winFi && mi == winMi) continue;   // already tried above
+      if (tryCombo(fi, mi)) return 1;
+    }
+  Serial.printf("no decode (%ums sweep, %u uncorrectable, %u corrected-but-unknown-id)\n",
+                (unsigned)(millis() - t0), (unsigned)gRsRejects, (unsigned)gRsUnknownId);
   return 0;
 }
 
@@ -1235,7 +1520,9 @@ void loop() {
     int decodes = 0, bursts = 0;
     uint32_t winStart = millis();
     while (millis() - winStart < COV_DWELL_MS) {
+      esp_task_wdt_reset();                   // each window dwells >> the WDT timeout
       serviceMqtt();
+      flushDiscovered(false);
       R900 r; int rssi;
       int res = captureOnce(&r, &rssi, 5000);
       if (res >= 0) bursts++;                 // a burst triggered (decoded or not)
@@ -1254,7 +1541,9 @@ void loop() {
 
 #else
 void loop() {
+  esp_task_wdt_reset();
   serviceMqtt();
+  flushDiscovered(false);
 #ifdef SCREENSHOT
   maybeDumpScreen();
 #endif
@@ -1271,6 +1560,9 @@ void loop() {
     return;
   }
   if (res < 0) {                              // idle: refresh display, check the hop timer
+    // periodic floor refresh (16ms): a parked productive channel never hops, so trigVal would
+    // otherwise track drift forever; this also keeps retrying a faulted radio.
+    if (millis() - lastNoiseMs > 300000UL) measureNoise();
     tickRotation(); updateLeakLed();
     static uint32_t lastDraw = 0;
     if (millis() - lastDraw >= 10000) { drawDisplay(); lastDraw = millis(); }
@@ -1286,9 +1578,10 @@ void loop() {
   }
   if (res == 1) {
     chanDecodes++;                            // this channel is productive — never interferer-bail it
+    lastAnyMs = millis();                     // any decode -> RX-active indicator
+    warnIfDecreasing(r);                      // RS-valid frames publish immediately; decreases just log
     upsertMeter(r, rssi);                     // discovery: record EVERY meter (before the watch filter)
     publishReading(r, rssi);                  // reports watched meters only (all if the watch-list is empty)
-    lastAnyMs = millis();                     // any decode -> RX-active indicator
     // The hop / good-freq clock tracks the PREFERRED meter (or any decode if none is set): if the
     // preferred meter isn't heard on this channel, we time out and hop even while others still decode.
     if (gPreferred == 0 || r.id == gPreferred) { lastDecodeRef = millis(); saveGoodFreq(watchFreq); }

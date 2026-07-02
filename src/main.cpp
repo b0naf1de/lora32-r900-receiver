@@ -31,7 +31,7 @@ void rtl_433_Callback(char* message) {
   count++;
 }
 
-static unsigned long nextHeartbeat = 0;
+static unsigned long lastHeartbeat = 0;
 
 void setup() {
   Serial.begin(115200);
@@ -54,9 +54,9 @@ void setup() {
 void loop() {
   rf.loop();
 
-  // ~30 s heartbeat: rich status dump + decoded-message count since boot.
-  if (millis() > nextHeartbeat) {
-    nextHeartbeat = millis() + 30000;
+  // ~30 s heartbeat: rich status dump + decoded-message count since boot (rollover-safe).
+  if (lastHeartbeat == 0 || millis() - lastHeartbeat >= 30000) {
+    lastHeartbeat = millis();
     Log.notice(F("--- heartbeat: %d msgs decoded since boot ---" CR), count);
     rf.getStatus();
   }
