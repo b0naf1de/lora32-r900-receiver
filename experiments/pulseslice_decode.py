@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-optionb_decode.py — software-slice the SX1276 RSSI-envelope captures from the Option-B firmware.
+pulseslice_decode.py — software-slice the SX1276 RSSI-envelope captures from the R900 reader.
 
-Input: lines from main_optionb.cpp serial:
+Input: lines from r900_reader.cpp serial:
   BURST dt=3.930us/sample N=8000 min=146(-73.0dBm) samples_in_burst=1065
   CAP:<hex bytes>             (each byte = RegRssiValue; dBm = -val/2; LOWER val = STRONGER signal)
 
@@ -10,7 +10,7 @@ We threshold the magnitude (signal "on" = val below threshold), turn runs into p
 (x dt), histogram them (looking for the clean 1x/2x/3x R900 structure the hardware slicer destroyed),
 write .ook, and decode with desktop rtl_433.
 
-Usage: python3 optionb_decode.py /tmp/optionb-caps.txt
+Usage: python3 pulseslice_decode.py /tmp/r900-caps.txt
 """
 FRAC=0.55
 import re, sys, subprocess, tempfile, os, statistics
@@ -122,10 +122,10 @@ def histo(durs, lab):
         print(f"    {b:3d}: {'#'*min(40,c[b])} ({c[b]})")
 
 def main():
-    path = sys.argv[1] if len(sys.argv) > 1 else "/tmp/optionb-caps.txt"
+    path = sys.argv[1] if len(sys.argv) > 1 else "/tmp/r900-caps.txt"
     bursts = parse(path)
     print(f"{len(bursts)} bursts")
-    outdir = tempfile.mkdtemp(prefix="optionb_")
+    outdir = tempfile.mkdtemp(prefix="r900_pulseslice_")
     decoded = 0
     for bi, (dt, vals) in enumerate(bursts):
         vals = median3(vals)              # kill single-sample RSSI glitches

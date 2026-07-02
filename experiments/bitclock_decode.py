@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-optionb_bitclock.py — decode Option-B RSSI captures via BIT-CLOCK RECOVERY (not pulse-slicing).
+bitclock_decode.py — decode SX1276 RSSI-envelope captures via BIT-CLOCK RECOVERY (not pulse-slicing).
 
 The RSSI envelope preserves R900's on/off structure but its fast-attack/slow-decay asymmetry
 corrupts carrier-OFF gap durations, defeating rtl_433's PCM pulse-slicer. Bit-clock recovery
@@ -9,7 +9,7 @@ re-synthesize a CLEAN .ook (exact 30us grid) from the recovered bits -> rtl_433 
 
 We brute-force (threshold, samples-per-bit, phase) and let rtl_433 be the success oracle.
 
-Usage: python3 optionb_bitclock.py /tmp/optionb-caps3.txt
+Usage: python3 bitclock_decode.py /tmp/r900-caps.txt
 """
 import re, sys, subprocess, tempfile, os, statistics
 
@@ -71,10 +71,10 @@ def recover(vals, dt, thresh, spb, phase):
     return bits
 
 def main():
-    path=sys.argv[1] if len(sys.argv)>1 else "/tmp/optionb-caps3.txt"
+    path=sys.argv[1] if len(sys.argv)>1 else "/tmp/r900-caps.txt"
     bursts=parse(path)
     print(f"{len(bursts)} bursts")
-    outdir=tempfile.mkdtemp(prefix="optionb_bc_")
+    outdir=tempfile.mkdtemp(prefix="r900_bitclock_")
     for bi,(dt,vals) in enumerate(bursts):
         vals=median3(vals)
         mn=min(vals); sv=sorted(vals); noise=sv[int(len(sv)*0.9)]

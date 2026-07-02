@@ -14,5 +14,11 @@ experiments/results/
 # UI prototypes + captured portal screenshots (contain real SSIDs/creds/meter ids — keep local only)
 experiments/ui/
 
+# Editor
+.vscode/
+
+# Firecrawl research scratch (downloaded reference source, not part of this project)
+.firecrawl/
+
 # OS
 .DS_Store

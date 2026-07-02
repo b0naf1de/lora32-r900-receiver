@@ -7,8 +7,8 @@ Ground-truth R900 (rtl_433 from RTL-SDR): base chip ~29-30us; pulses cluster 28/
 gaps 33/63/93/124us (1x/2x/3x/4x of ~30us).
 
 If the ESP's base unit is ~2x (~60us), the per-edge GPIO ISR is merging chips -> R900 PCM slicer
-can't sync -> CRC fail. That would mean Patch 02 (preamble) is NOT the fix; ISR speed / Option-B
-envelope capture is.
+can't sync -> CRC fail. (This was the diagnostic that pointed away from the hardware slicer and
+toward the RSSI-envelope capture the reader now uses.)
 
 Usage:
   python3 analyze_raw.py results/<label>-raw/*.txt

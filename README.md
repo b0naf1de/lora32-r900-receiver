@@ -2,7 +2,7 @@
 
 **A standalone [Neptune R900](https://github.com/bemasher/rtlamr/wiki/Protocol#r900-consumption-message) water-meter reader for the ~$30 LilyGO LoRa32 (ESP32 + Semtech SX1276) — no RTL-SDR, no PC.**
 
-It decodes R900 water-meter transmissions entirely on the microcontroller and publishes them to **Home Assistant over MQTT** (with auto-discovery), shows live status on the onboard **OLED**, and **self-calibrates** to a clean radio channel so it's portable to any site.
+It decodes R900 water-meter transmissions entirely on the microcontroller and publishes them via **MQTT**, shows live status on the onboard **OLED**, and **self-calibrates** to a clean radio channel.
 
 > **License: GPL-2.0-or-later.** The on-MCU R900 decoder is a port of [rtl_433](https://github.com/merbanan/rtl_433)'s `neptune_r900.c`. See [Credits](#credits--attribution).
 
@@ -10,29 +10,31 @@ It decodes R900 water-meter transmissions entirely on the microcontroller and pu
 
 ## Why this exists
 
-R900 meters frequency-hop OOK bursts at 32.768 kbit/s across ~50 channels in the 911–920 MHz band. The "obvious" approach — feed the SX1276's **hardware OOK data slicer** into [rtl_433_ESP](https://github.com/NorthernMan54/rtl_433_ESP) — **does not work for R900**: the slicer's AC-coupled envelope splits R900's sustained multi-chip pulses (the 2×/3× symbols), so frames never validate. This reproduces [rtl_433_ESP issue #87](https://github.com/NorthernMan54/rtl_433_ESP/issues/87). That path decodes *slower* OOK sensors (Acurite, Interlogix, …) fine — just not R900.
+I wanted a self-contained, R900 meter reader to watch for indications of possible water leaks in a footprint that I could discretely place in line-of-sight of my water meter. I also thought it would be fun to gift a unit to some of my neighborhood friends. Although, I am capturing consumption, I've found that I primarily care about leak detection. Therefore, my goal is to get at least one good meter reading per day pulled into Home Assistant (via MQTT) and alert me if there is a possible leak. 
 
-The fix used here ("Option B") bypasses the slicer entirely:
+R900 meters frequency-hop OOK bursts at 32.768 kbit/s across ~50 channels in the 911–920 MHz band (in the US). The "obvious" approach — feed the SX1276's **hardware OOK data slicer** into [rtl_433_ESP](https://github.com/NorthernMan54/rtl_433_ESP) — **does not work for R900**: the slicer's AC-coupled envelope splits R900's sustained multi-chip pulses (the 2×/3× symbols), so frames never validate. This reproduces [rtl_433_ESP issue #87](https://github.com/NorthernMan54/rtl_433_ESP/issues/87). 
+
+The fix used here bypasses the slicer entirely:
 
 1. **Capture the raw RSSI envelope.** Poll `RegRssiValue` (0x11) over raw SPI at ~4 µs/sample (~8 samples per R900 chip). RSSI is *upstream* of the OOK slicer, so a sustained carrier reads continuously high.
 2. **Recover bits in software.** Median filter → burst-local threshold → resample at the 30.5176 µs bit clock → **majority-vote per bit** (robust to the RSSI's shallow, asymmetric attack/decay).
-3. **Decode the frame on-MCU.** A C port of rtl_433's `neptune_r900` decoder: find the preamble/sync, validate the base-6 payload (a strong implicit integrity check), and extract meter id, consumption, leak flags.
+3. **Decode and integrity-check the frame on-MCU.** A C port of rtl_433's `neptune_r900` decoder: find the preamble/sync and unpack the base-6 payload. Then — unlike the stock decoder — verify it against the frame's **Reed-Solomon parity** (a shortened RS(31,26) over GF(32); [rtlamr](https://github.com/bemasher/rtlamr) validates it, rtl_433 never did), which also **error-corrects** up to a few corrupted symbols so bursts nicked by interference still read. Only then extract meter id, consumption, and leak flags.
 
-A continuous interferer once sat on the meter's band during development, which led to the **channel survey**: at boot the board sweeps 911–920 MHz, measures each window's RSSI **duty cycle**, and parks on the quietest one — automatically avoiding interferers with no external reference. The survey also **ranks** every window cleanest-first; at runtime the board hops in that order (toward the productive band centre near 916 MHz) and **bails early** from any channel that keeps producing bursts which never decode — catching *bursty* interferers that duty cycle alone misses.
+To avoid a continuous interferer sitting on the meter's band, a **channel survey** was added: at boot the board sweeps 911–920 MHz, measures each window's RSSI **duty cycle**, and parks on the quietest one — automatically avoiding interferers with no external reference. The survey also **ranks** every window cleanest-first; at runtime the board hops through the ranking in that order (covering the whole band, not fixating on any one window) and **bails early** from any channel that keeps producing bursts which never decode — catching *bursty* interferers that duty cycle alone misses.
 
 ---
 
 ## What you get
 
 - **Standalone decode** on the ESP32 (~100 ms/burst), no PC or SDR in the loop.
-- **Home Assistant MQTT discovery** — each meter appears as its own device (`Neptune R900 (LoRa32) <id>`) with `Consumption` (gal, `total_increasing`), `Leak Now`, and `RSSI` sensors. Consumption is divided by 10 (R900 reports tenths of a gallon).
+- **Reed-Solomon integrity + error correction** — every reading is verified against the frame's RS(31,26) parity (a check rtl_433's R900 decoder omits), and marginal bursts with a few corrupted symbols are corrected rather than dropped.
+- **MQTT publish** — each discovered meter is published as its own device with `Consumption` (gal, `total_increasing`), `Leak Now`, and `RSSI` sensors. Consumption is divided by 10 (R900 reports tenths of a gallon).
 - **Availability** via MQTT Last-Will + a 5-min retained heartbeat → a `connectivity` binary sensor and `unavailable` entities when the board drops.
 - **OLED status display** — WiFi / MQTT / RX indicators and the **watched frequency** in the header bar. When more than one meter is in view it **rotates** through them (8 s each, with a brief label blink so the change registers), showing the meter number *or its nickname*, leak duration, leak-now (None / Intermittent / Continuous), a live "updated N s ago" counter, and — while waiting — a **countdown** to the next channel hop.
 - **Leak LED** — the onboard user LED (GPIO25) flashes **slowly (1.5 s)** for an intermittent leak and **fast (0.5 s)** for a definite leak-now; off when clear. The hardwired red LED is the power indicator.
-- **Self-calibrating, interferer-aware scanning** — portable; a boot survey ranks the band cleanest-first and parks on the best window, remembers the last good frequency in NVS, hops best-first toward the productive band centre when it stops hearing the meter, and **bails early** from bursty interferers. With no meter configured it keeps sweeping to discover every meter in range.
-- **Setup portal** — the board boots blank and hosts its own Wi-Fi access point; from your phone you set Wi-Fi + MQTT, pick which meters to **watch** (with optional nicknames and one **preferred** meter), and choose the MQTT topic — no reflash, no `secrets.h`. Re-open it anytime by **double-tapping RST**.
+- **Self-calibrating, interferer-aware scanning** — portable; a boot survey ranks the band cleanest-first and parks on the best window, remembers the last good frequency in NVS, hops cleanest-first through the whole band when it stops hearing the meter, and **bails early** from bursty interferers. With no meter configured it keeps sweeping to discover every meter in range.
+- **Setup portal** — the board boots blank and hosts its own Wi-Fi access point; from your phone you set Wi-Fi + MQTT, pick which meters to **watch** (with optional nicknames and one **preferred** meter), and choose the MQTT topic. Re-open it anytime by **double-tapping RST**.
 - **Optional MQTT diagnostics** — a toggle (portal field "Diagnostics to MQTT", persisted in NVS, **off by default**) publishes `entity_category: diagnostic` sensors for watched frequency, last-known-good frequency, and seconds-since-last-decode.
-- **Desktop tooling** (`experiments/`) for capturing and validating the decode pipeline against `rtl_433`.
 
 > ⚠️ **Single-channel by nature.** The SX1276 has a 250 kHz max bandwidth and no I/Q, so this watches one ~250 kHz window and catches the meter as it hops by (typically every few minutes). For full broadband, multi-protocol coverage, use an RTL-SDR with [rtlamr](https://github.com/bemasher/rtlamr) / [rtlamr2mqtt](https://github.com/allangood/rtlamr2mqtt). This board is the cheap, low-power, single-meter appliance.
 
@@ -62,7 +64,7 @@ pio device list
 ### 3. Build, flash, monitor
 The firmware boots blank — there's no `secrets.h` to create and nothing to configure at compile time. Build the default env, flash, and watch the serial log:
 ```bash
-pio run -t upload      # builds the default (optionb) env and flashes
+pio run -t upload      # builds and flashes the reader (default env)
 pio device monitor -b 115200
 ```
 At boot you'll see the channel survey; once configured, WiFi/MQTT connect and `R900 DECODE …` lines appear as meters are heard. The OLED shows live status immediately.
@@ -88,7 +90,7 @@ A reference set of HA helpers/automations for "last reading time", a 1-hour stal
 
 ## Configuration reference
 
-Most behavior is tunable via `#define`s near the top of `src/main_optionb.cpp`:
+Most behavior is tunable via `#define`s near the top of `src/r900_reader.cpp`:
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -108,13 +110,12 @@ The duty filter in `loop()` (`above >= 700 && above <= 9000`) rejects continuous
 ## Repository layout
 
 ```
-src/main_optionb.cpp   The firmware (capture + DSP + R900 decode + WiFi/MQTT/OLED + setup portal)
+src/r900_reader.cpp    The firmware (capture + DSP + R900 decode + WiFi/MQTT/OLED + setup portal)
 src/portal_page.h      The setup-portal web UI, served at 192.168.4.1/setup
-src/main.cpp           Experimental rtl_433_ESP hardware-slicer path (does NOT decode R900)
-platformio.ini         Two envs; `optionb` is the working one (default)
+platformio.ini         Build envs: `r900-reader` (default), plus `coverage`/`screenshot` diagnostics
 experiments/           Desktop Python tools used to develop & validate the decoder:
-  optionb_bitclock.py    bit-clock-recovery decoder for serial RSSI captures (the reference impl)
-  optionb_decode.py      pulse-slice variant
+  bitclock_decode.py     bit-clock-recovery decoder for serial RSSI captures (the reference impl)
+  pulseslice_decode.py   pulse-slice variant
   analyze_raw.py         pulse/gap histogram vs R900 chip timing
   esp_raw_to_ook.py      convert ESP captures to .ook for desktop rtl_433
   trial.py               serial + RTL-SDR oracle trial runner
@@ -127,8 +128,8 @@ experiments/           Desktop Python tools used to develop & validate the decod
 This project stands on a lot of prior work:
 
 - **[rtl_433](https://github.com/merbanan/rtl_433)** (GPL-2.0-or-later) — the on-MCU R900 decoder is a port of `devices/neptune_r900.c` by **Jeffrey S. Ruby**. The protocol decode logic, base-6 mapping, and field layout are theirs.
-- **[rtl_433_ESP](https://github.com/NorthernMan54/rtl_433_ESP)** by NorthernMan54 (and the [thesavant42 fork](https://github.com/thesavant42/rtl_433_ESP)) — the hardware-slicer path and the SX127x OOK bring-up; where the bitrate root-cause and [issue #87](https://github.com/NorthernMan54/rtl_433_ESP/issues/87) were understood.
-- **[rtlamr](https://github.com/bemasher/rtlamr)** by Douglas Hall — the canonical R900 protocol reference (center frequency 912.38 MHz, packet structure).
+- **[rtl_433_ESP](https://github.com/NorthernMan54/rtl_433_ESP)** by NorthernMan54 (and the [thesavant42 fork](https://github.com/thesavant42/rtl_433_ESP)) — the SX127x OOK bring-up and where the bitrate root-cause and [issue #87](https://github.com/NorthernMan54/rtl_433_ESP/issues/87) were understood (the hardware-slicer approach this project ultimately bypassed).
+- **[rtlamr](https://github.com/bemasher/rtlamr)** by Douglas Hall — the canonical R900 protocol reference (center frequency 912.38 MHz, packet structure) and the source of the **Reed-Solomon parity** scheme this reader ports for integrity + error correction.
 - **[Entropy512/r900_esphome](https://github.com/Entropy512/r900_esphome)** — prior embedded R900-on-ESP art and discussion of the high-bitrate OOK limitation.
 - **[RadioLib](https://github.com/jgromes/RadioLib)** by Jan Gromeš (MIT) — SX1276 driver / low-level register access.
 - **[PubSubClient](https://github.com/knolleary/pubsubclient)** by Nick O'Leary (MIT) — MQTT client.

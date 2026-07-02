@@ -13,7 +13,7 @@ Every new screen is auto-saved as screen-NN.png; curate/rename afterwards.
 Requires: pyserial, Pillow  (pip install pyserial pillow)
 
 When you're done capturing, re-flash the normal firmware:
-    pio run -e optionb -t upload
+    pio run -t upload
 """
 import argparse, os, sys, time
 

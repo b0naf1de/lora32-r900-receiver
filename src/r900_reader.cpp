@@ -8,21 +8,18 @@
   this program therefore is licensed GPL-2.0-or-later. See LICENSE and README (Credits).
 
   ---
-  SX1276 RSSI-envelope capture (bypasses the hardware OOK slicer).
+  How it reads R900: SX1276 RSSI-envelope capture + on-MCU software decode.
 
-  The hardware OOK data slicer on the SX127x splits R900's sustained 2x/3x pulses (proven across
-  PEAK/AVERAGE/FIXED thresholds, AGC on/off, narrow/wide RxBw — the demod envelope AC-couples).
-  RegRssiValue (0x11) is the RAW received signal strength, upstream of that slicer, so a sustained
-  carrier reads continuously high. This firmware tunes one R900 channel in OOK continuous mode and,
-  on burst onset, captures RegRssiValue as fast as possible into RAM, then dumps it to serial as hex.
+  The SX127x hardware OOK data slicer cannot read R900 — it splits the sustained 2x/3x pulses
+  (proven across PEAK/AVERAGE/FIXED thresholds, AGC on/off, narrow/wide RxBw — the demod envelope
+  AC-couples). So this firmware bypasses the slicer entirely: it reads RegRssiValue (0x11), the RAW
+  received signal strength upstream of the slicer, so a sustained carrier reads continuously high.
+  It tunes one R900 channel in OOK continuous mode and, on burst onset, captures RegRssiValue as fast
+  as possible into RAM, recovers the bit-clock in software, and decodes + RS-corrects the R900 frame
+  on-MCU (see r900_decode / rsCorrect below), then publishes to MQTT / Home Assistant.
 
-  Desktop side (optionb_decode.py): threshold the magnitude trace -> pulse durations -> .ook -> rtl_433.
-
-  Make-or-break unknown this answers: does RegRssiValue update fast enough (us/sample) to resolve a
-  ~30.5 us R900 chip, and does the magnitude trace show the clean 1x/2x/3x structure the OOK slicer
-  destroyed? Build/flash: pio run -e optionb -t upload
+  Build/flash: pio run -t upload   (host-side capture analysis lives in experiments/)
 */
-#ifdef OPTIONB
 #include <Arduino.h>
 #include <SPI.h>
 #include <RadioLib.h>   // RADIOLIB_LOW_LEVEL=1 (build flag) exposes getMod() for direct register access
@@ -1274,7 +1271,7 @@ void setup() {
   Serial.begin(115200);
   delay(800);
   Serial.println();
-  Serial.println("=== OPTIONB RSSI-envelope capture de-risk ===");
+  Serial.println("=== R900 reader (SX1276 RSSI-envelope capture) ===");
   gfInit();                          // GF(32) tables for the RS integrity check (before any decode)
   pinMode(LEAK_LED_PIN, OUTPUT); digitalWrite(LEAK_LED_PIN, LOW);   // leak LED off until we have a reading
 
@@ -1331,7 +1328,7 @@ void setup() {
       u8g2.drawStr(0, 11, PRODUCT_NAME);
       u8g2.drawHLine(0, 14, 128);
       u8g2.drawStr(0, 34, "Press RST again now");
-      u8g2.drawStr(0, 50, "= WiFi/MQTT setup");
+      u8g2.drawStr(0, 50, "to enter setup");
       u8g2.sendBuffer();
     }
     uint32_t w = millis();                      // hold the arm window so a 2nd tap can be caught
@@ -1590,5 +1587,4 @@ void loop() {
     delay(800);                               // burst seen but no decode -> brief backoff
   }
 }
-#endif
 #endif
