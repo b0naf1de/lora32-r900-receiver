@@ -35,11 +35,31 @@
 #include <esp_task_wdt.h> // loop watchdog: a wedged loop reboots instead of hanging until power-cycle
 // No compile-time secrets: the device always starts blank and is configured only via the setup portal.
 
+// ---- board selection (build flag -DBOARD_HELTEC_V4; default = LilyGO LoRa32 V2.1.6) ----
+#ifdef BOARD_HELTEC_V4
+// Heltec WiFi LoRa 32 V4: ESP32-S3 + SX1262. Pins per the Meshtastic heltec_v4 variant (field-proven):
+// SX1262 NSS=8 DIO1(IRQ)=14 RST=12 BUSY=13 ; SPI SCK=9 MISO=11 MOSI=10 ; OLED SDA=17 SCL=18 RST=21
+// behind Vext(GPIO36, active LOW) ; RF front-end module (V4.2 GC1109 / V4.3 KCT8103L) powered in setup().
+// The SX1262 has no register-mapped RSSI — see fastRssi() for the GetRssiInst command path.
+SX1262 radio = new Module(8, 14, 12, 13);
+#define CS_PIN     8       // SX1262 NSS
+#define BUSY_PIN   13      // SX1262 BUSY: must be low before every SPI command
+#define SPI_PINS   9, 11, 10, 8    // SCK, MISO, MOSI, SS
+#define BOARD_NAME "Heltec V4 SX1262"
+#define RDR_ID     "hv4r900"       // per-board HA reader-device identity (meters stay shared)
+#define RDR_NAME   "R900 Heltec V4 Reader"
+#define RDR_MF     "Heltec"
+#else
 // ttgo-lora32-v21 SX1276 pins: NSS=18 DIO0=26 RST=23 DIO1=33 ; SPI SCK=5 MISO=19 MOSI=27
 SX1276 radio = new Module(18, 26, 23, 33);
-
 #define RSSI_REG 0x11      // RADIOLIB_SX127X_REG_RSSI_VALUE_FSK ; dBm = -val/2
 #define CS_PIN   18        // SX1276 NSS
+#define SPI_PINS 5, 19, 27, 18
+#define BOARD_NAME "LoRa32 SX1276"
+#define RDR_ID     "lora32r900"    // per-board HA reader-device identity (meters stay shared)
+#define RDR_NAME   "R900 LoRa32 Reader"
+#define RDR_MF     "LilyGO"
+#endif
 #define CAP_N    15000     // ~59ms at 3.93us/sample -> covers a full R900 burst (~50-60ms)
 static uint8_t cap[CAP_N];           // raw RSSI ring buffer (capture order)
 static uint8_t lin[CAP_N];           // ring linearised to chronological order + median-filtered
@@ -301,7 +321,12 @@ static bool         diagEnabled = false; // publish diagnostic sensors to MQTT (
 static uint32_t     lastDiag = 0;        // last diagnostic publish (ms)
 static uint32_t     lastBatt = 0;        // last battery publish (ms)
 #define BATT_MS     300000UL             // publish battery every 5 min
+#ifdef BOARD_HELTEC_V4
+#define BATT_PIN      1                  // Heltec V4: VBAT via ~1/4.9 divider on GPIO1 …
+#define BATT_ADC_CTRL 37                 // … gated by ADC_CTRL (drive HIGH to enable the divider)
+#else
 #define BATT_PIN    35                   // LilyGO LoRa32 V2.1.6: VBAT/2 via 100K/100K divider on GPIO35
+#endif
 static void publishBatt();               // forward decl (defined below publishDiag)
 
 // HA diagnostic sensors (watched freq / last-known-good / seconds since last decode). Published only
@@ -314,12 +339,12 @@ static void publishDiagDiscovery(bool en) {
   };
   char t[96], p[420];
   for (auto &x : d) {
-    snprintf(t, sizeof(t), "homeassistant/sensor/lora32r900_%s/config", x.obj);
+    snprintf(t, sizeof(t), "homeassistant/sensor/" RDR_ID "_%s/config", x.obj);
     if (en) {
       snprintf(p, sizeof(p),
-        "{\"name\":\"%s\",\"uniq_id\":\"lora32r900_%s\",\"stat_t\":\"%s\",\"avty_t\":\"%s\","
+        "{\"name\":\"%s\",\"uniq_id\":\"" RDR_ID "_%s\",\"stat_t\":\"%s\",\"avty_t\":\"%s\","
         "\"ent_cat\":\"diagnostic\",\"unit_of_meas\":\"%s\",\"val_tpl\":\"%s\","
-        "\"dev\":{\"ids\":[\"lora32r900_reader\"]}}", x.name, x.obj, diagTopic, availTopic, x.unit, x.tpl);
+        "\"dev\":{\"ids\":[\"" RDR_ID "_reader\"]}}", x.name, x.obj, diagTopic, availTopic, x.unit, x.tpl);
       pubRetained(t, p);
     } else {
       mqtt.publish(t, "", true);            // empty retained payload removes the entity from HA
@@ -334,15 +359,15 @@ static void publishBattDiscovery() {
     {"power_source","Power Source", nullptr,      nullptr, "mdi:power-plug", "{{ value_json.src }}"},
   };
   for (auto &x : d) {
-    snprintf(t, sizeof(t), "homeassistant/sensor/lora32r900_%s/config", x.obj);
+    snprintf(t, sizeof(t), "homeassistant/sensor/" RDR_ID "_%s/config", x.obj);
     char dca[32] = "", unt[32] = "", ico[40] = "";
     if (x.dev_cla) snprintf(dca, sizeof(dca), "\"dev_cla\":\"%s\",", x.dev_cla);
     if (x.unit)    snprintf(unt, sizeof(unt), "\"unit_of_meas\":\"%s\",", x.unit);
     if (x.icon)    snprintf(ico, sizeof(ico), "\"ic\":\"%s\",", x.icon);
     snprintf(p, sizeof(p),
-      "{\"name\":\"%s\",\"uniq_id\":\"lora32r900_%s\",\"stat_t\":\"%s\",\"avty_t\":\"%s\","
+      "{\"name\":\"%s\",\"uniq_id\":\"" RDR_ID "_%s\",\"stat_t\":\"%s\",\"avty_t\":\"%s\","
       "\"ent_cat\":\"diagnostic\",%s%s%s\"val_tpl\":\"%s\","
-      "\"dev\":{\"ids\":[\"lora32r900_reader\"]}}",
+      "\"dev\":{\"ids\":[\"" RDR_ID "_reader\"]}}",
       x.name, x.obj, battTopic, availTopic, dca, unt, ico, x.tpl);
     pubRetained(t, p);
   }
@@ -352,11 +377,11 @@ static void publishBattDiscovery() {
 static void publishReaderDiscovery() {
   char p[400];
   snprintf(p, sizeof(p),
-    "{\"name\":\"Reader Online\",\"obj_id\":\"lora32r900_reader_online\",\"uniq_id\":\"lora32r900_reader_online\","
+    "{\"name\":\"Reader Online\",\"obj_id\":\"" RDR_ID "_reader_online\",\"uniq_id\":\"" RDR_ID "_reader_online\","
     "\"stat_t\":\"%s\",\"dev_cla\":\"connectivity\",\"pl_on\":\"online\",\"pl_off\":\"offline\","
-    "\"dev\":{\"ids\":[\"lora32r900_reader\"],\"name\":\"R900 LoRa32 Reader\",\"mf\":\"LilyGO\",\"mdl\":\"LoRa32 SX1276\"}}",
+    "\"dev\":{\"ids\":[\"" RDR_ID "_reader\"],\"name\":\"" RDR_NAME "\",\"mf\":\"" RDR_MF "\",\"mdl\":\"" BOARD_NAME "\"}}",
     availTopic);
-  mqtt.publish("homeassistant/binary_sensor/lora32r900_reader_online/config", p, true);
+  mqtt.publish("homeassistant/binary_sensor/" RDR_ID "_reader_online/config", p, true);
 }
 
 #define MQTT_RETRY_MS 30000UL      // connect() blocks on the TCP handshake; without a retry interval
@@ -365,7 +390,7 @@ static void mqttEnsure() {
   if (WiFi.status() != WL_CONNECTED || mqtt.connected() || cfgServer[0] == '\0') return;
   if (lastMqttTry && millis() - lastMqttTry < MQTT_RETRY_MS) return;
   lastMqttTry = millis();
-  String cid = "lora32r900-" + String((uint32_t)ESP.getEfuseMac(), HEX);
+  String cid = RDR_ID "-" + String((uint32_t)ESP.getEfuseMac(), HEX);
   // LWT: if we drop without a clean disconnect, the broker retains "offline" on AVAIL_TOPIC.
   if (mqtt.connect(cid.c_str(), cfgUser, cfgPass, availTopic, 0, true, "offline")) {
     mqtt.publish(availTopic, "online", true);     // birth (retained, overwrites the previous value)
@@ -426,7 +451,11 @@ static void publishReading(const R900 &r, int rssiVal) {
 // ---- onboard SSD1306 OLED status display ----
 // reset = U8X8_PIN_NONE: do NOT drive GPIO16 (faults on the ESP32-PICO-D4 -> boot-loop). The panel
 // powers up reset-free and ACKs on I2C, so no reset pulse is needed.
+#ifdef BOARD_HELTEC_V4
+U8G2_SSD1306_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, /*rst*/ 21, /*scl*/ 18, /*sda*/ 17);  // panel RST is wired on this board
+#else
 U8G2_SSD1306_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, /*rst*/ U8X8_PIN_NONE, /*scl*/ 22, /*sda*/ 21);
+#endif
 #define RX_ACTIVE_MS  600000UL        // "receiving" indicator on if any decode within 10 min
 static bool     oledPresent = false;  // set true only if a panel ACKs at 0x3C (else run headless)
 static uint32_t lastAnyMs = 0;        // millis() of ANY meter's last decode (RX-active indicator)
@@ -536,9 +565,21 @@ static float    chanRank[N_WINDOWS];  // survey windows, sorted ascending by dut
 static int      nRank = 0;
 static uint32_t chanArriveMs = 0;     // millis() we parked on the current watchFreq
 static int      chanNoDecode = 0;     // # bursts seen with NO decode since arriving on this channel
+static int      chanContinuous = 0;   // subset of the above that were continuous-carrier (interferer sig)
 static int      chanDecodes  = 0;     // # decodes since arriving (>0 => proven-good, never bail)
+#ifdef BOARD_HELTEC_V4
+// SX1262 is a marginal R900 front end: it decodes only ~1 in ~11 R900LIKE bursts (bench 2026-07-05),
+// so 45s/3-bursts false-flags a REAL meter channel as an interferer before it can land a decode —
+// the reader then roams forever and never marks any channel productive. Set the bail ABOVE the 3-min
+// DISCOVER_TIMEOUT_MS so the discovery-hop (not the bail) bounds the dwell: 3 min at ~9%/burst is
+// >99% likely to catch a decode on a genuine channel, and a pure interferer still gets left after
+// that 3-min sweep tick. (On the SX1276 the fast 45s bail is right because it decodes near-instantly.)
+#define BURST_BAIL_MS   240000UL
+#define BURST_BAIL_MIN  30
+#else
 #define BURST_BAIL_MS   45000UL       // give a channel this long, and...
 #define BURST_BAIL_MIN  3             // ...if >=3 bursts arrived but none decoded, it's an interferer -> hop
+#endif
 // short memory of recently-bailed (interferer) channels so the ranked hop doesn't re-park on them
 #define BAIL_MEM     4
 #define BAIL_TTL_MS  600000UL         // 10 min
@@ -551,7 +592,7 @@ static bool isBailed(float f) {
   return false;
 }
 static void markBailed(float f) { bailFreq[bailPos] = f; bailAt[bailPos] = millis(); bailPos = (bailPos + 1) % BAIL_MEM; }
-static void resetChanStats() { chanArriveMs = millis(); chanNoDecode = 0; chanDecodes = 0; }
+static void resetChanStats() { chanArriveMs = millis(); chanNoDecode = 0; chanContinuous = 0; chanDecodes = 0; }
 // soft memory of just-tried windows so hops sweep DIFFERENT clean windows (cover the productive core in
 // rank order) instead of snapping back to the single best one; entries expire after ~2 revisit periods.
 #define VISIT_MEM    6
@@ -567,7 +608,11 @@ static bool isRecent(float f) {
 static void markVisited(float f) { visitFreq[visitPos] = f; visitAt[visitPos] = millis(); visitPos = (visitPos + 1) % VISIT_MEM; }
 
 // ---- leak LED (the board's one user LED, GPIO25; the red power LED is hardwired = power indicator) ----
+#ifdef BOARD_HELTEC_V4
+#define LEAK_LED_PIN  35              // Heltec V4 white LED; active-high
+#else
 #define LEAK_LED_PIN  25              // LED_BUILTIN on this board (ttgo-lora32-v21new); active-high (HIGH = lit)
+#endif
 static Ticker  leakTicker;
 static void    leakToggle() { static bool on = false; on = !on; digitalWrite(LEAK_LED_PIN, on); }
 // 0=none -> off, 1=intermittent -> slow flash, 2=continuous/now -> fast flash
@@ -995,6 +1040,7 @@ static void runPortal() {
   WiFi.mode(WIFI_AP_STA);                            // AP for the portal; STA up only for the network scan
   WiFi.softAP(CFG_AP_NAME, CFG_AP_PASS);
   WiFi.scanNetworks(true);
+  dnsServer.setErrorReplyCode(DNSReplyCode::NoError);  // EDNS0 queries fail the lib's one-question check; NXDOMAIN there kills Samsung captive detection
   dnsServer.start(53, "*", WiFi.softAPIP());
   webServer.on("/",            HTTP_GET,  handleIntro);   // captive landing -> steer to a full browser
   webServer.on("/setup",       HTTP_GET,  handleRoot);    // the full config SPA
@@ -1020,7 +1066,10 @@ static void runPortal() {
     maybeDumpScreen();
 #endif
     R900 r; int rssi;
-    if (captureOnce(&r, &rssi, 250) == 1) {          // short idle keeps the web server responsive
+    if (WiFi.softAPgetStationNum() > 0) {            // phone on the AP: pause discovery so DNS/HTTP answer captive probes promptly
+      lastHeard = millis();                          // and don't hop channels while paused
+      delay(2);
+    } else if (captureOnce(&r, &rssi, 250) == 1) {   // short idle keeps the web server responsive
       upsertMeter(r, rssi); saveGoodFreq(watchFreq); lastHeard = millis();
     }
     if (millis() - lastHeard > SETUP_HOP_MS) { hopToNextFreq(); lastHeard = millis(); }  // keep searching
@@ -1051,6 +1100,21 @@ static SPISettings spiSet(8000000, MSBFIRST, SPI_MODE0); // SX1276 max ~10MHz
 // RadioLib's SPIgetRegValue measured ~45us/sample (per-call txn + masking overhead) — far too slow
 // for R900's 30us chip. Raw SPI with CS via direct GPIO register is ~10x faster. Caller wraps the
 // tight loop in one SPI.beginTransaction/endTransaction.
+#ifdef BOARD_HELTEC_V4
+// SX1262 has no flat register map: instantaneous RSSI is the GetRssiInst command (0x15) — opcode +
+// status + value = 3 bytes/sample (vs the SX1276's 2), and BUSY must be low before NSS drops.
+// Same encoding as the SX127x: dBm = -val/2, lower raw value = stronger. Whether this polls fast
+// AND linearly enough to resolve 30us chips is THE open question for this board (wiki: "Would
+// Option B port to a SX1262?"). REG_ macros because ESP32-S3's GPIO struct layout differs.
+static inline uint8_t fastRssi() {
+  while (REG_READ(GPIO_IN_REG) & (1u << BUSY_PIN)) {}  // fast commands: sub-us typical
+  uint8_t b[3] = { 0x15, 0x00, 0x00 };                 // GetRssiInst, status, RssiInst
+  REG_WRITE(GPIO_OUT_W1TC_REG, 1u << CS_PIN);          // CS low
+  SPI.transfer(b, 3);                                  // one block txn (3x fewer per-call overheads)
+  REG_WRITE(GPIO_OUT_W1TS_REG, 1u << CS_PIN);          // CS high
+  return b[2];
+}
+#else
 static inline uint8_t fastRssi() {
   GPIO.out_w1tc = (1u << CS_PIN); // CS low
   SPI.transfer(RSSI_REG & 0x7f);  // read address (MSB=0)
@@ -1058,6 +1122,7 @@ static inline uint8_t fastRssi() {
   GPIO.out_w1ts = (1u << CS_PIN); // CS high
   return v;
 }
+#endif
 static inline int readRssi() { // single read with its own transaction (trigger/setup use)
   SPI.beginTransaction(spiSet);
   uint8_t v = fastRssi();
@@ -1076,7 +1141,11 @@ static inline int readRssi() { // single read with its own transaction (trigger/
 #define SCAN_DWELL 400       // ms per channel
 #define PREF_FREQ  916.0f    // when the band is uniformly clean, bias toward this (R900 hop-set sweet spot)
 
+#ifdef BOARD_HELTEC_V4
+static void retune(float f) { radio.standby(); radio.setFrequency(f); radio.startReceive(); delayMicroseconds(800); }
+#else
 static void retune(float f) { radio.standby(); radio.setFrequency(f); radio.setOOK(true); radio.receiveDirect(); delayMicroseconds(800); }
+#endif
 
 static void surveyChannels() {
   Serial.println("=== channel survey (no oracle): find cleanest R900 window ===");
@@ -1115,8 +1184,23 @@ static void surveyChannels() {
   retune(watchFreq);
 }
 
-// full SX1276 (re)initialisation; false = radio/SPI unreachable (status codes must not be ignored:
+// full radio (re)initialisation; false = radio/SPI unreachable (status codes must not be ignored:
 // a failed init would otherwise survey and capture garbage)
+#ifdef BOARD_HELTEC_V4
+static bool initRadio(float f) {
+  // SX1262: no OOK mode and no direct-RX — irrelevant, Option B never uses the packet demod.
+  // Plain GFSK RX keeps the front end tuned + GetRssiInst live. RxBw widest (467kHz): RSSI must
+  // track R900's 30us carrier-off gaps. TCXO on DIO3 @1.8V, DIO2 drives the FEM TX/RX switch
+  // (both values from the Meshtastic heltec_v4 variant).
+  int st = radio.beginFSK(f, 4.8, 5.0, 467.0, 10, 16, 1.8); // freq,br,freqDev,rxBw,pwr,preamble,tcxo
+  if (st != RADIOLIB_ERR_NONE) { Serial.printf("RADIO: beginFSK failed (%d)\n", st); return false; }
+  radio.setDio2AsRfSwitch(true);
+  radio.setRxBoostedGainMode(true);   // sensitivity over current draw (~2mA) — we're chasing -80dBm bursts
+  st = radio.startReceive();
+  if (st != RADIOLIB_ERR_NONE) { Serial.printf("RADIO: startReceive failed (%d)\n", st); return false; }
+  return true;
+}
+#else
 static bool initRadio(float f) {
   // RxBw WIDE (250kHz max): RSSI must track R900's 30us carrier-off gaps (narrower is too slow).
   int st = radio.beginFSK(f, 4.8, 5.0, 250.0, 10, 16); // freq,br,freqDev,rxBw,pwr,preamble
@@ -1127,6 +1211,7 @@ static bool initRadio(float f) {
   if (st != RADIOLIB_ERR_NONE) { Serial.printf("RADIO: receiveDirect failed (%d)\n", st); return false; }
   return true;
 }
+#endif
 
 // measure the noise floor on the current channel and set the burst trigger threshold.
 // A live front end always shows thermal-noise variance; a flatlined RSSI means the radio/SPI is dead
@@ -1141,7 +1226,7 @@ static void measureNoise() {
     noiseVal = acc / 4000;
     lastNoiseMs = millis();
     if (mx > mn) { gRadioFault = false; break; }
-    Serial.printf("RADIO FAULT: RSSI flatlined at %d — reinitialising SX1276 (attempt %d)\n", noiseVal, attempt + 1);
+    Serial.printf("RADIO FAULT: RSSI flatlined at %d — reinitialising radio (attempt %d)\n", noiseVal, attempt + 1);
     if (attempt >= 3) { gRadioFault = true; break; }   // give up for now; the idle re-measure keeps retrying
     if (initRadio(watchFreq)) retune(watchFreq);
     delay(200);
@@ -1248,9 +1333,16 @@ static void hopToNextFreq() {
 static void publishBatt() {
   if (!mqtt.connected()) return;
   uint32_t sum = 0;
+#ifdef BOARD_HELTEC_V4
+  pinMode(BATT_ADC_CTRL, OUTPUT); digitalWrite(BATT_ADC_CTRL, HIGH); delay(5);  // enable the divider
+  for (int i = 0; i < 16; i++) sum += analogReadMilliVolts(BATT_PIN);
+  digitalWrite(BATT_ADC_CTRL, LOW);
+  uint32_t vbat_mv = (uint32_t)(sum / 16 * 5.12f);   // ~1/4.9 divider + cal (Meshtastic heltec_v4 value)
+#else
   for (int i = 0; i < 16; i++) sum += analogReadMilliVolts(BATT_PIN);
   uint32_t half_mv = sum / 16;
   uint32_t vbat_mv = half_mv * 2;
+#endif
   int pct = constrain((int)((vbat_mv - 3300) * 100 / (4200 - 3300)), 0, 100);
   const char *src = (vbat_mv > 4100) ? "usb" : "batt";
   char p[64];
@@ -1271,13 +1363,28 @@ void setup() {
   Serial.begin(115200);
   delay(800);
   Serial.println();
-  Serial.println("=== R900 reader (SX1276 RSSI-envelope capture) ===");
+  Serial.println("=== R900 reader (" BOARD_NAME " RSSI-envelope capture) ===");
   gfInit();                          // GF(32) tables for the RS integrity check (before any decode)
   pinMode(LEAK_LED_PIN, OUTPUT); digitalWrite(LEAK_LED_PIN, LOW);   // leak LED off until we have a reading
 
+#ifdef BOARD_HELTEC_V4
+  // Power rails before any peripheral talk: Vext (active LOW) feeds the OLED; the RF front-end
+  // module needs its LDO + chip-enable or the SX1262 hears nothing through the antenna path.
+  pinMode(36, OUTPUT); digitalWrite(36, LOW);   // Vext ON -> OLED powered
+  pinMode(7,  OUTPUT); digitalWrite(7,  HIGH);  // Vfem LDO: power the FEM (GC1109 / KCT8103L)
+  pinMode(2,  OUTPUT); digitalWrite(2,  HIGH);  // FEM CSD chip-enable
+  pinMode(46, OUTPUT); digitalWrite(46, LOW);   // V4.2 GC1109 CPS: PA bypass (we never transmit)
+  pinMode(5,  OUTPUT); digitalWrite(5,  LOW);   // V4.3 KCT8103L CTX: RX LNA path
+  delay(50);
+#endif
+
   // OLED is OPTIONAL — probe at 0x3C first with a short timeout so a missing/mis-wired panel
   // can't stall the I2C bus and watchdog-reset the boot (root cause of the earlier boot loop).
+#ifdef BOARD_HELTEC_V4
+  Wire.begin(17, 18);
+#else
   Wire.begin(21, 22);
+#endif
   Wire.setClock(400000);
   Wire.setTimeOut(50);
   Wire.beginTransmission(0x3C);
@@ -1293,17 +1400,17 @@ void setup() {
   }
 
   // Radio up early so BOTH normal metering AND the setup portal can decode/discover meters.
-  SPI.begin(5, 19, 27, 18);
+  SPI.begin(SPI_PINS);
   while (!initRadio(916.300f)) {       // surface a dead radio at boot instead of capturing garbage
     if (oledPresent) {
       u8g2.clearBuffer(); u8g2.setFont(u8g2_font_6x12_tf);
       u8g2.drawStr(0, 26, "Radio init FAILED");
-      u8g2.drawStr(0, 42, "check SX1276 - retrying");
+      u8g2.drawStr(0, 42, "check radio - retrying");
       u8g2.sendBuffer();
     }
     delay(5000);
   }
-  Serial.println("SX1276 up (OOK direct-RX)");
+  Serial.println(BOARD_NAME " up (RSSI capture ready)");
   { Preferences p; p.begin("r900", true); goodFreq = p.getFloat("goodfreq", 0.0f); p.end(); }
 
   // Double-tap-RST detector (flag in NVS so it survives the EN-pin reset). A 2nd reset within
@@ -1362,6 +1469,14 @@ void setup() {
     retune(watchFreq);
     Serial.printf("=> parking on last-known-good %.3f MHz\n", watchFreq);
   }
+
+#ifdef FIXED_FREQ
+  // Bench test (oracle correlation): pin ONE channel, never hop/bail — so every V4 burst is on the
+  // same channel as a co-parked RTL-SDR, making time-coincidence mean same-signal.
+  watchFreq = FIXED_FREQ;
+  retune(watchFreq);
+  Serial.printf("=> FIXED_FREQ test: pinned to %.3f MHz (hop/bail disabled)\n", watchFreq);
+#endif
 
   measureNoise();                  // noise floor + trigger threshold on the chosen channel
   lastDecodeRef = millis();        // start the decode-timeout clock
@@ -1431,7 +1546,7 @@ static int captureOnce(R900 *r, int *rssiOut, uint32_t maxIdleMs) {
   bool r900like = (above >= 700 && above <= 9000);     // bursty packet, not a continuous carrier
   Serial.printf("BURST dt=%.3fus/sample N=%d min=%d(%.1fdBm) samples_in_burst=%d %s\n",
                 dt, CAP_N, mn, -mn / 2.0, above, r900like ? "R900LIKE" : "skip-continuous");
-  if (!r900like) return 0;
+  if (!r900like) return 2;   // 2 = continuous-carrier (interferer signature); distinct from 0 (R900LIKE, failed)
 
 #ifdef DUMP_RAW
   for (long k = 0; k < CAP_N; k++) sprintf(hexbuf + k * 2, "%02x", lin[k]);
@@ -1546,9 +1661,24 @@ void loop() {
 #endif
   R900 r; int rssi;
   int res = captureOnce(&r, &rssi, 3000);     // returns within ~3s if idle so MQTT/OLED stay serviced
-  if (res == 0) chanNoDecode++;               // burst arrived here but didn't decode
+  if (res == 0 || res == 2) chanNoDecode++;   // any non-decoding burst (R900LIKE-failed or continuous)
+  if (res == 2) chanContinuous++;             // continuous-carrier specifically
   // interferer bail: if this channel keeps producing bursts that never decode, it's an interferer (not
   // a meter mid-revisit-gap) — hop early and remember it, instead of dwelling the full hop timeout.
+#ifndef FIXED_FREQ
+#ifdef BOARD_HELTEC_V4
+  // Fast-escape a continuous-carrier interferer even on the marginal SX1262: its signature is many
+  // skip-continuous detections with almost no R900LIKE bursts, which is unambiguous within ~45s and
+  // must NOT wait the long BURST_BAIL_MS (that slack exists only for real-but-marginal channels).
+  if (chanDecodes == 0 && chanContinuous >= 40 && (chanNoDecode - chanContinuous) <= 3 &&
+      millis() - chanArriveMs >= 45000UL) {
+    Serial.printf("interferer(carrier): %d continuous / %d bursts in %lus on %.3f MHz — bailing\n",
+                  chanContinuous, chanNoDecode, (unsigned long)((millis() - chanArriveMs) / 1000), watchFreq);
+    markBailed(watchFreq); hopToNextFreq();
+    tickRotation(); updateLeakLed(); drawDisplay();
+    return;
+  }
+#endif
   if (chanDecodes == 0 && chanNoDecode >= BURST_BAIL_MIN && millis() - chanArriveMs >= BURST_BAIL_MS) {
     Serial.printf("interferer: %d bursts, 0 decodes in %lus on %.3f MHz — bailing\n",
                   chanNoDecode, (unsigned long)((millis() - chanArriveMs) / 1000), watchFreq);
@@ -1556,6 +1686,7 @@ void loop() {
     tickRotation(); updateLeakLed(); drawDisplay();
     return;
   }
+#endif
   if (res < 0) {                              // idle: refresh display, check the hop timer
     // periodic floor refresh (16ms): a parked productive channel never hops, so trigVal would
     // otherwise track drift forever; this also keeps retrying a faulted radio.
@@ -1565,12 +1696,14 @@ void loop() {
     if (millis() - lastDraw >= 10000) { drawDisplay(); lastDraw = millis(); }
     // watch-all: measure time PARKED (chanArriveMs) so continuous decodes don't pin us to one window;
     // watching a specific meter: measure time since its last decode (lastDecodeRef) to park & hold.
+#ifndef FIXED_FREQ
     uint32_t held = millis() - (watchAll() ? chanArriveMs : lastDecodeRef);
     if (held > hopTimeout()) {
       Serial.printf("%s %lu min on %.3f — hopping to sweep for more meters\n",
                     watchAll() ? "discovery:" : "no decode for", hopTimeout() / 60000, watchFreq);
       hopToNextFreq();
     }
+#endif
     return;
   }
   if (res == 1) {
