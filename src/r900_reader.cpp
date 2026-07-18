@@ -308,9 +308,12 @@ struct Watch { uint32_t id; char nick[NICK_LEN + 1]; };
 static Watch        gWatch[MAX_WATCH];
 static int          gWatchN = 0;
 static uint32_t     gPreferred = 0;      // top-priority meter: drives channel selection + shows first (0 = none)
-static bool         watchAll() { return gWatchN == 0 && gPreferred == 0; }   // nothing configured = show/report all
+// "Watch all": report EVERY meter, ignoring the explicit list. Independently settable (HA master switch /
+// portal empty-list), persisted in NVS. gWatch[] still holds the explicit picks so toggling back restores them.
+static bool         gWatchAll = true;
+static bool         watchAll() { return gWatchAll; }
 static int          watchIdx(uint32_t id) { for (int i = 0; i < gWatchN; i++) if (gWatch[i].id == id) return i; return -1; }
-static bool         isWatched(uint32_t id) { return watchAll() || id == gPreferred || watchIdx(id) >= 0; }
+static bool         isWatched(uint32_t id) { return gWatchAll || id == gPreferred || watchIdx(id) >= 0; }
 static const char  *nickOf(uint32_t id) { int i = watchIdx(id); return (i >= 0 && gWatch[i].nick[0]) ? gWatch[i].nick : nullptr; }
 // label for the OLED / logs: the nickname if set, else "Meter: <id>"
 static void meterLabel(uint32_t id, char *buf, size_t n) {
@@ -384,6 +387,25 @@ static void publishReaderDiscovery() {
   mqtt.publish("homeassistant/binary_sensor/" RDR_ID "_reader_online/config", p, true);
 }
 
+// ---- writable HA controls: the device subscribes to <base>/reader/+/set (diag/watchall switches +
+// setup/reboot/rescan buttons) and <base>/+/watch/set (per-meter watch switches), applies the change,
+// persists to NVS, and echoes retained state so HA restores it across reboots. Heavy actions defer to loop().
+static void publishControlsDiscovery();
+static void publishReaderControlStates();
+static void publishWatchState(uint32_t id);
+static void publishWatchSwitchDiscovery(uint32_t id);
+static void republishMeterSwitches();
+static void onMqtt(char *topic, uint8_t *payload, unsigned int len);
+static volatile bool gRebootReq = false, gSetupReq = false, gRescanReq = false;
+static void persistWatch() {
+  Preferences p; p.begin("r900", false);
+  p.putInt("watchn", gWatchN);
+  if (gWatchN) p.putBytes("watch", gWatch, gWatchN * sizeof(Watch)); else p.remove("watch");
+  p.putBool("watchall", gWatchAll);
+  p.end();
+}
+static void persistDiag() { Preferences p; p.begin("r900", false); p.putBool("diag", diagEnabled); p.end(); }
+
 #define MQTT_RETRY_MS 30000UL      // connect() blocks on the TCP handshake; without a retry interval
 static uint32_t lastMqttTry = 0;   // a down broker would stall the radio-capture loop on every pass
 static void mqttEnsure() {
@@ -399,6 +421,12 @@ static void mqttEnsure() {
     publishBattDiscovery();
     publishBatt(); lastBatt = millis();
     publishDiagDiscovery(diagEnabled);           // create or remove the diagnostic sensors per the toggle
+    publishControlsDiscovery();                  // HA switches (diag/watch-all) + action buttons
+    publishReaderControlStates();
+    republishMeterSwitches();                    // re-advertise per-meter watch switches after a reconnect
+    char sub[64];                                // command topics (re-subscribed on every reconnect)
+    snprintf(sub, sizeof(sub), "%s/reader/+/set", cfgTopic); mqtt.subscribe(sub);
+    snprintf(sub, sizeof(sub), "%s/+/watch/set",  cfgTopic); mqtt.subscribe(sub);
   }
 }
 
@@ -446,6 +474,90 @@ static void publishReading(const R900 &r, int rssiVal) {
     r.id, nk ? nk : "", r.consumption, r.backflow, r.leak, r.leaknow, -rssiVal / 2);
   pubRetained(t, p);
   Serial.printf("  -> MQTT published (%s)\n", t);
+}
+
+// Retained ON/OFF for a per-meter watch switch (literal list membership, independent of Watch-all).
+static void publishWatchState(uint32_t id) {
+  char t[56]; snprintf(t, sizeof(t), "%s/%u/watch/state", cfgTopic, id);
+  pubRetained(t, watchIdx(id) >= 0 ? "ON" : "OFF");
+}
+// Per-meter "Watched" switch. Published for EVERY heard meter (from upsertMeter), so an unwatched
+// neighbour is still selectable from HA — otherwise picking meters there would be chicken-and-egg.
+// Carries the full device block so the meter shows a proper name even before any sensor data arrives.
+static void publishWatchSwitchDiscovery(uint32_t id) {
+  char t[64], p[400];
+  snprintf(t, sizeof(t), "homeassistant/switch/lora32r900_%u_watch/config", id);
+  snprintf(p, sizeof(p),
+    "{\"name\":\"Watched\",\"uniq_id\":\"lora32r900_%u_watch\",\"stat_t\":\"%s/%u/watch/state\","
+    "\"cmd_t\":\"%s/%u/watch/set\",\"avty_t\":\"%s\",\"ent_cat\":\"config\",\"ic\":\"mdi:eye\","
+    "\"dev\":{\"ids\":[\"lora32r900_%u\"],\"name\":\"Neptune R900 (LoRa32) %u\",\"mf\":\"Neptune\",\"mdl\":\"R900\"}}",
+    id, id, cfgTopic, id, cfgTopic, id, availTopic, id, id);
+  pubRetained(t, p);
+  publishWatchState(id);
+}
+static void publishReaderControlStates() {
+  char t[56];
+  snprintf(t, sizeof(t), "%s/reader/diag/state", cfgTopic);     pubRetained(t, diagEnabled ? "ON" : "OFF");
+  snprintf(t, sizeof(t), "%s/reader/watchall/state", cfgTopic); pubRetained(t, gWatchAll ? "ON" : "OFF");
+}
+static void publishControlsDiscovery() {
+  char t[80], p[400];
+  snprintf(t, sizeof(t), "homeassistant/switch/" RDR_ID "_diag/config");
+  snprintf(p, sizeof(p),
+    "{\"name\":\"Diagnostics\",\"uniq_id\":\"" RDR_ID "_diag\",\"stat_t\":\"%s/reader/diag/state\","
+    "\"cmd_t\":\"%s/reader/diag/set\",\"avty_t\":\"%s\",\"ent_cat\":\"config\",\"ic\":\"mdi:bug-check\","
+    "\"dev\":{\"ids\":[\"" RDR_ID "_reader\"]}}", cfgTopic, cfgTopic, availTopic);
+  pubRetained(t, p);
+  snprintf(t, sizeof(t), "homeassistant/switch/" RDR_ID "_watchall/config");
+  snprintf(p, sizeof(p),
+    "{\"name\":\"Watch All Meters\",\"uniq_id\":\"" RDR_ID "_watchall\",\"stat_t\":\"%s/reader/watchall/state\","
+    "\"cmd_t\":\"%s/reader/watchall/set\",\"avty_t\":\"%s\",\"ent_cat\":\"config\",\"ic\":\"mdi:eye-check\","
+    "\"dev\":{\"ids\":[\"" RDR_ID "_reader\"]}}", cfgTopic, cfgTopic, availTopic);
+  pubRetained(t, p);
+  struct { const char *obj, *name, *ic; } btn[] = {
+    {"setup",  "Enter Setup Mode", "mdi:cog"},
+    {"reboot", "Reboot",           "mdi:restart"},
+    {"rescan", "Rescan Channels",  "mdi:radar"},
+  };
+  for (auto &b : btn) {
+    snprintf(t, sizeof(t), "homeassistant/button/" RDR_ID "_%s/config", b.obj);
+    snprintf(p, sizeof(p),
+      "{\"name\":\"%s\",\"uniq_id\":\"" RDR_ID "_%s\",\"cmd_t\":\"%s/reader/%s/set\",\"avty_t\":\"%s\","
+      "\"ent_cat\":\"config\",\"ic\":\"%s\",\"dev\":{\"ids\":[\"" RDR_ID "_reader\"]}}",
+      b.name, b.obj, cfgTopic, b.obj, availTopic, b.ic);
+    pubRetained(t, p);
+  }
+}
+// MQTT command handler (runs inside mqtt.loop()). Switches carry "ON"/"OFF"; buttons any payload.
+static void onMqtt(char *topic, uint8_t *payload, unsigned int len) {
+  char msg[8]; unsigned int n = len < sizeof(msg) - 1 ? len : sizeof(msg) - 1;
+  memcpy(msg, payload, n); msg[n] = 0;
+  bool on = (n >= 2 && msg[0] == 'O' && msg[1] == 'N');
+  size_t bl = strlen(cfgTopic);
+  if (strncmp(topic, cfgTopic, bl) != 0 || topic[bl] != '/') return;
+  const char *sub = topic + bl + 1;                      // past "<base>/"
+  if (strncmp(sub, "reader/", 7) == 0) {
+    const char *name = sub + 7;
+    if      (!strcmp(name, "diag/set"))     { diagEnabled = on; persistDiag(); publishDiagDiscovery(diagEnabled); publishReaderControlStates(); Serial.printf("MQTT: diag=%d\n", on); }
+    else if (!strcmp(name, "watchall/set")) { gWatchAll = on; persistWatch(); publishReaderControlStates(); Serial.printf("MQTT: watchall=%d\n", on); }
+    else if (!strcmp(name, "setup/set"))    gSetupReq = true;
+    else if (!strcmp(name, "reboot/set"))   gRebootReq = true;
+    else if (!strcmp(name, "rescan/set"))   gRescanReq = true;
+    return;
+  }
+  const char *slash = strchr(sub, '/');                  // per-meter: "<id>/watch/set"
+  if (!slash || strcmp(slash, "/watch/set") != 0) return;
+  uint32_t id = strtoul(sub, nullptr, 10);
+  if (id == 0) return;
+  int wi = watchIdx(id);
+  if (on) {
+    if (wi < 0 && gWatchN < MAX_WATCH) { gWatch[gWatchN].id = id; gWatch[gWatchN].nick[0] = 0; gWatchN++; persistWatch(); Serial.printf("MQTT: watch +%u\n", id); }
+    else if (wi < 0) Serial.printf("MQTT: watch-list full (%d) — ignoring +%u\n", MAX_WATCH, id);
+  } else if (wi >= 0) {
+    for (int i = wi; i < gWatchN - 1; i++) gWatch[i] = gWatch[i + 1];
+    gWatchN--; persistWatch(); Serial.printf("MQTT: watch -%u\n", id);
+  }
+  publishWatchState(id);                                 // echo (snaps HA back if a change was rejected)
 }
 
 // ---- onboard SSD1306 OLED status display ----
@@ -507,6 +619,12 @@ static void upsertMeter(const R900 &r, int rssi) {   // add or refresh a meter; 
   else { slot = 0; for (int i = 1; i < nMeters; i++) if (meters[i].lastMs < meters[slot].lastMs) slot = i; }
   meters[slot].id = r.id; meters[slot].r = r; meters[slot].rssi = rssi; meters[slot].lastMs = now;
   saveDiscovered();                   // a new/replaced meter id -> persist the discovered set
+  if (mqtt.connected()) publishWatchSwitchDiscovery(r.id);  // expose a HA "Watched" switch even for unwatched meters
+}
+// Re-advertise every known meter's watch switch — called on each (re)connect so switches survive a
+// broker retained-wipe or a meter first heard during an MQTT outage (upsertMeter skips those).
+static void republishMeterSwitches() {
+  for (int i = 0; i < nMeters; i++) publishWatchSwitchDiscovery(meters[i].id);
 }
 
 // ids the RS corrector is allowed to repair toward (see r900_decode): configured or recently heard
@@ -858,6 +976,8 @@ static void loadConfig() {
     for (int i = 0; i < gWatchN; i++) { gWatch[i].nick[NICK_LEN] = 0; sanitizeNick(gWatch[i].nick); }
     gPreferred = prefs.getUInt("pref", 0);
   } else { gWatchN = 0; gPreferred = 0; }             // never configured -> watch all
+  // Independently settable from HA; default preserves the legacy "empty list = watch all" meaning on upgrade.
+  gWatchAll = prefs.getBool("watchall", gWatchN == 0 && gPreferred == 0);
   prefs.end();
 }
 
@@ -869,6 +989,7 @@ static bool connectWifi(uint32_t timeoutMs) {
   uint32_t t0 = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - t0 < timeoutMs) delay(150);
   WiFi.setAutoReconnect(true);
+  WiFi.setSleep(false);   // keep the modem awake so ICMP echo (ping) answers reliably; negligible cost on USB power
   return WiFi.status() == WL_CONNECTED;
 }
 
@@ -961,6 +1082,7 @@ static void apiSave() {
   if (gPreferred && watchIdx(gPreferred) < 0 && gWatchN < MAX_WATCH) {
     gWatch[gWatchN].id = gPreferred; gWatch[gWatchN].nick[0] = 0; gWatchN++;
   }
+  gWatchAll = (gWatchN == 0 && gPreferred == 0);   // portal convention: an empty watch-list means watch all
   Preferences p; p.begin("r900", false);
   p.putString("ssid", cfgSsid); p.putString("wpass", cfgWpass);
   p.putString("server", cfgServer); p.putUShort("port", cfgPort);
@@ -969,6 +1091,7 @@ static void apiSave() {
   p.putInt("watchn", gWatchN);
   if (gWatchN) p.putBytes("watch", gWatch, gWatchN * sizeof(Watch)); else p.remove("watch");
   p.putUInt("pref", gPreferred);
+  p.putBool("watchall", gWatchAll);
   p.end();
   buildTopics();
   webServer.send(200, "application/json", "{\"ok\":true}");
@@ -1486,6 +1609,7 @@ void setup() {
   // saved/seed creds, or opens the "R900-Reader-Setup" AP (double-tap RST to force it).
   runProvisioning(forcePortal);
   mqtt.setServer(cfgServer, cfgPort);
+  mqtt.setCallback(onMqtt);   // HA writable controls (switches/buttons) — see onMqtt / publishControlsDiscovery
   mqtt.setBufferSize(640);
   mqtt.setKeepAlive(300);   // > the longest blocking stretch (band survey ~20s, hop probing ~8s, capture ~3s) so LWT won't false-fire
   mqttEnsure();             // connect now -> publishes birth "online" + reader-online discovery at boot
@@ -1509,6 +1633,12 @@ static void serviceMqtt() {
     if (diagEnabled && millis() - lastDiag > 30000) { publishDiag(); lastDiag = millis(); }                // 30s diagnostics
     if (millis() - lastBatt > BATT_MS) { publishBatt(); lastBatt = millis(); }                            // 5-min battery
   }
+  // deferred HA button actions (set in onMqtt; run here, off the MQTT callback stack)
+  if (gRebootReq) { Serial.println("MQTT: reboot"); delay(150); ESP.restart(); }
+  if (gSetupReq)  { Serial.println("MQTT: enter setup portal");
+    Preferences d; d.begin("drd", false); d.putBool("armed", true); d.end(); delay(150); ESP.restart(); }  // arm the double-reset flag, then reboot into the portal
+  if (gRescanReq) { gRescanReq = false; Serial.println("MQTT: rescan channels");
+    esp_task_wdt_reset(); surveyChannels(); measureNoise(); resetChanStats(); }
 }
 
 // Capture one burst on the current channel and try to decode it. Pure capture + DSP + decode; the
