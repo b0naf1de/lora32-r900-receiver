@@ -401,6 +401,7 @@ static void persistWatch() {
   Preferences p; p.begin("r900", false);
   p.putInt("watchn", gWatchN);
   if (gWatchN) p.putBytes("watch", gWatch, gWatchN * sizeof(Watch)); else p.remove("watch");
+  p.putUInt("pref", gPreferred);
   p.putBool("watchall", gWatchAll);
   p.end();
 }
@@ -937,6 +938,7 @@ static void loadDiscovered() {
 static WebServer     webServer(80);
 static DNSServer     dnsServer;
 static volatile bool gApply = false, gFactory = false;
+static bool          gApMode = false;   // true = serving the config AP (setup/offline); false = STA on the LAN
 
 // Placeholder page (the polished SPA from experiments/ui/redesign-device.html gets embedded next).
 #include "portal_page.h"   // PROGMEM PORTAL_PAGE, auto-generated from experiments/ui/redesign-device.html
@@ -1013,13 +1015,29 @@ static void apJson(JsonArray &aps, int n) {
 }
 // GET /api/state — config + AP scan + discovered/watched meters (passwords as "set" flags only)
 static void apiState() {
-  DynamicJsonDocument d(4096);
+  DynamicJsonDocument d(8192);
   d["ap"]   = WiFi.isConnected() ? WiFi.SSID() : String("");
   d["ip"]   = WiFi.isConnected() ? WiFi.localIP().toString() : String("");
   d["ssid"] = cfgSsid;
   d["wifiPwSet"] = (cfgWpass[0] != '\0');
   d["server"] = cfgServer; d["port"] = cfgPort; d["user"] = cfgUser;
   d["mqttPwSet"] = (cfgPass[0] != '\0'); d["topic"] = cfgTopic; d["diag"] = diagEnabled;
+  // live device-status block for the always-on status page (never carries any password)
+  JsonObject dev = d.createNestedObject("device");
+  dev["mode"] = gApMode ? "ap" : "sta";
+  dev["wifi"] = WiFi.isConnected();
+  dev["ssid"] = WiFi.isConnected() ? WiFi.SSID() : String("");
+  dev["ip"]   = WiFi.isConnected() ? WiFi.localIP().toString()
+                                   : (gApMode ? WiFi.softAPIP().toString() : String(""));
+  dev["mqtt"] = mqtt.connected();
+  dev["freq"] = watchFreq;
+  if (lastAnyMs) dev["sinceDecode"] = (millis() - lastAnyMs) / 1000; else dev["sinceDecode"] = nullptr;
+#ifdef FIXED_FREQ
+  dev["nextHop"] = nullptr;                          // pinned channel: no auto-hop
+#else
+  uint32_t el = millis() - (watchAll() ? chanArriveMs : lastDecodeRef);   // same countdown the OLED shows
+  dev["nextHop"] = (hopTimeout() > el) ? (hopTimeout() - el) / 1000 : 0;
+#endif
   int n = WiFi.scanComplete();
   if (n < 0) WiFi.scanNetworks(true);          // kick async scan if none ready
   JsonArray aps = d.createNestedArray("aps");
@@ -1035,6 +1053,9 @@ static void apiState() {
     int wi = watchIdx(meters[i].id);
     m["nick"] = (wi >= 0) ? gWatch[wi].nick : ""; m["watched"] = (wi >= 0);
     m["preferred"] = (meters[i].id == gPreferred);
+    m["cons"] = meters[i].r.consumption;             // raw 1/10-gallon count; UI divides by 10 for display
+    m["leak"] = meters[i].r.leak; m["leaknow"] = meters[i].r.leaknow;
+    m["age"]  = (millis() - meters[i].lastMs) / 1000;
     if (wi >= 0) added[wi] = true;
   }
   for (int i = 0; i < gWatchN; i++) {
@@ -1042,6 +1063,7 @@ static void apiState() {
     JsonObject m = ms.createNestedObject();
     m["id"] = gWatch[i].id; m["dbm"] = nullptr; m["nick"] = gWatch[i].nick;   // null = not heard yet
     m["watched"] = true; m["preferred"] = (gWatch[i].id == gPreferred);
+    m["cons"] = nullptr; m["leak"] = 0; m["leaknow"] = 0; m["age"] = nullptr;
   }
   String out; serializeJson(d, out);
   webServer.send(200, "application/json", out);
@@ -1069,31 +1091,38 @@ static void apiSave() {
   sanitizeTopic(cfgTopic);
   if (cfgTopic[0] == '\0') strcpy(cfgTopic, "r900_meter");
   diagEnabled = d["diag"] | false;
-  gWatchN = 0;
-  for (JsonObject w : d["watch"].as<JsonArray>()) {
-    if (gWatchN >= MAX_WATCH) break;
-    uint32_t id = w["id"] | 0u; if (!id) continue;    // 0u: meter ids use the full 32 bits ('| 0' would truncate at 2^31)
-    gWatch[gWatchN].id = id;
-    strncpy(gWatch[gWatchN].nick, w["nick"] | "", NICK_LEN); gWatch[gWatchN].nick[NICK_LEN] = 0;
-    sanitizeNick(gWatch[gWatchN].nick);
-    gWatchN++;
-  }
-  gPreferred = d["preferred"] | 0u;
-  if (gPreferred && watchIdx(gPreferred) < 0 && gWatchN < MAX_WATCH) {
-    gWatch[gWatchN].id = gPreferred; gWatch[gWatchN].nick[0] = 0; gWatchN++;
-  }
-  gWatchAll = (gWatchN == 0 && gPreferred == 0);   // portal convention: an empty watch-list means watch all
+  // watch-list / nicknames / preferred are owned by POST /api/meters now — apiSave never touches them.
   Preferences p; p.begin("r900", false);
   p.putString("ssid", cfgSsid); p.putString("wpass", cfgWpass);
   p.putString("server", cfgServer); p.putUShort("port", cfgPort);
   p.putString("user", cfgUser); p.putString("pass", cfgPass);
   p.putString("topic", cfgTopic); p.putBool("diag", diagEnabled);
-  p.putInt("watchn", gWatchN);
-  if (gWatchN) p.putBytes("watch", gWatch, gWatchN * sizeof(Watch)); else p.remove("watch");
-  p.putUInt("pref", gPreferred);
-  p.putBool("watchall", gWatchAll);
   p.end();
   buildTopics();
+  webServer.send(200, "application/json", "{\"ok\":true}");
+}
+// POST /api/meters {meters:[{id,watched,nick,preferred}]} — owns the watch-list, nicknames and preferred
+// meter, independent of WiFi/MQTT config. The status page auto-saves here on any watch/nick/star change.
+static void apiMeters() {
+  DynamicJsonDocument d(4096);
+  if (deserializeJson(d, webServer.arg("plain"))) { webServer.send(400, "application/json", "{\"ok\":false}"); return; }
+  gWatchN = 0; gPreferred = 0;
+  for (JsonObject m : d["meters"].as<JsonArray>()) {
+    uint32_t id = m["id"] | 0u; if (!id) continue;    // 0u: ids use all 32 bits
+    if (m["preferred"] | false) gPreferred = id;
+    if (!(m["watched"] | false)) continue;            // only checked meters enter the list
+    if (gWatchN >= MAX_WATCH) continue;
+    gWatch[gWatchN].id = id;
+    strncpy(gWatch[gWatchN].nick, m["nick"] | "", NICK_LEN); gWatch[gWatchN].nick[NICK_LEN] = 0;
+    sanitizeNick(gWatch[gWatchN].nick);
+    gWatchN++;
+  }
+  if (gPreferred && watchIdx(gPreferred) < 0 && gWatchN < MAX_WATCH) {   // preferred implies watched
+    gWatch[gWatchN].id = gPreferred; gWatch[gWatchN].nick[0] = 0; gWatchN++;
+  }
+  gWatchAll = (gWatchN == 0 && gPreferred == 0);       // same convention: an empty list means watch all
+  persistWatch();                                      // persists watchn/watch/pref/watchall to NVS
+  if (mqtt.connected()) republishMeterSwitches();      // keep HA per-meter switches in sync
   webServer.send(200, "application/json", "{\"ok\":true}");
 }
 static void apiApply()   { webServer.send(200, "application/json", "{\"ok\":true}"); gApply = true; }
@@ -1131,16 +1160,39 @@ font-size:1.2em;font-weight:700;margin:16px 0;cursor:pointer;user-select:all}
 <h1>R900 Reader — Setup</h1><p class=s>Connected to the setup network.</p>
 <p>If this pop-up is too small for setup, open this address in your phone or computer's <b>web browser</b>:</p>
 <div class=u id=addr onclick="cp()">http://192.168.4.1/setup</div>
-<p class=n>Tip: tap the address to copy it, then paste it into your browser's address bar.</p>
+<p class=n>Tap the address to copy it, then paste it into your browser's address bar.</p>
 <p class=n><a class=x href="http://192.168.4.1/setup">…or continue in this window anyway</a></p>
-<script>function cp(){var t='http://192.168.4.1/setup',e=document.getElementById('addr');
-try{navigator.clipboard&&navigator.clipboard.writeText(t)}catch(x){}
-try{var r=document.createRange();r.selectNodeContents(e);var s=getSelection();s.removeAllRanges();s.addRange(r);document.execCommand('copy');s.removeAllRanges()}catch(x){}
-var o=e.textContent;e.textContent='Copied ✓';setTimeout(function(){e.textContent=o},1200);}</script>
+<script>function cp(){var t='http://192.168.4.1/setup',ta=document.createElement('textarea');
+ta.value=t;ta.style.position='fixed';ta.style.opacity=0;document.body.appendChild(ta);ta.focus();ta.select();
+try{document.execCommand('copy')}catch(x){}document.body.removeChild(ta);
+var e=document.getElementById('addr'),o=e.textContent;e.textContent='Copied ✓';setTimeout(function(){e.textContent=o},1200);}</script>
 </div></body></html>)INTRO";
 
 static void handleIntro() { webServer.send_P(200, "text/html", INTRO_PAGE); }
 static void handleRoot()  { webServer.send_P(200, "text/html", PORTAL_PAGE); }
+
+// Register every HTTP route on the shared webServer. Called by BOTH the AP setup portal (gApMode) and
+// the always-on STA server, so the same SPA + API is reachable in either mode. On the LAN, "/" is the
+// status SPA; in AP mode "/" is the captive intro that steers the phone to a full browser at /setup.
+static void registerRoutes() {
+  webServer.on("/",             HTTP_GET,  []() { gApMode ? handleIntro() : handleRoot(); });
+  webServer.on("/setup",        HTTP_GET,  handleRoot);
+  webServer.on("/api/state",    HTTP_GET,  apiState);
+  webServer.on("/api/scan",     HTTP_GET,  apiScan);
+  webServer.on("/api/save",     HTTP_POST, apiSave);
+  webServer.on("/api/meters",   HTTP_POST, apiMeters);
+  webServer.on("/api/apply",    HTTP_POST, apiApply);
+  webServer.on("/api/factory",  HTTP_POST, apiFactory);
+  webServer.on("/api/testwifi", HTTP_POST, apiTestWifi);
+  webServer.onNotFound([]() {
+    if (gApMode) {                                    // captive probes -> 302 to the portal (triggers the sign-in banner)
+      webServer.sendHeader("Location", "http://192.168.4.1/", true);
+      webServer.send(302, "text/plain", "");
+    } else {
+      handleRoot();                                   // LAN: unknown path -> serve the SPA (refresh-safe)
+    }
+  });
+}
 
 // radio helpers (defined later) used by the setup-mode discovery loop
 static void retune(float f);
@@ -1165,20 +1217,8 @@ static void runPortal() {
   WiFi.scanNetworks(true);
   dnsServer.setErrorReplyCode(DNSReplyCode::NoError);  // EDNS0 queries fail the lib's one-question check; NXDOMAIN there kills Samsung captive detection
   dnsServer.start(53, "*", WiFi.softAPIP());
-  webServer.on("/",            HTTP_GET,  handleIntro);   // captive landing -> steer to a full browser
-  webServer.on("/setup",       HTTP_GET,  handleRoot);    // the full config SPA
-  webServer.on("/api/state",   HTTP_GET,  apiState);
-  webServer.on("/api/scan",    HTTP_GET,  apiScan);
-  webServer.on("/api/save",    HTTP_POST, apiSave);
-  webServer.on("/api/apply",   HTTP_POST, apiApply);
-  webServer.on("/api/factory",  HTTP_POST, apiFactory);
-  webServer.on("/api/testwifi", HTTP_POST, apiTestWifi);
-  // OS captive-detection probes (hotspot-detect.html, generate_204, ncsi.txt, …) get a 302 to the
-  // intro — a redirect triggers the "Sign in to network" banner more reliably than a 200 body.
-  webServer.onNotFound([]() {
-    webServer.sendHeader("Location", "http://192.168.4.1/", true);
-    webServer.send(302, "text/plain", "");
-  });
+  gApMode = true;                                     // "/" serves the captive intro; /api/state reports mode=ap
+  registerRoutes();
   webServer.begin();
   Serial.printf("config portal up @ 192.168.4.1 (setup: http://192.168.4.1/setup) — discovering on %.3f MHz\n", watchFreq);
   uint32_t start = millis(), lastHeard = millis();
@@ -1209,11 +1249,16 @@ static void runPortal() {
 // and run locally. Re-open the portal anytime via double-tap RST.
 static void runProvisioning(bool forcePortal) {
   loadConfig();
-  if (forcePortal) { runPortal(); return; }   // runPortal never actually returns (reboots on apply/factory)
+  // forced (double-tap RST) OR never configured -> AP setup portal (never returns; reboots on apply/factory)
+  if (forcePortal || cfgSsid[0] == '\0') { runPortal(); return; }
   bool ok = connectWifi(9000);                 // standalone-first: stored creds, else run local
   Serial.printf("WiFi %s  watch=%d pref=%u  mqtt=%s:%u\n",
                 ok ? WiFi.localIP().toString().c_str() : "(offline)",
                 gWatchN, (unsigned)gPreferred, cfgServer, cfgPort);
+  // always-on status/config server on the LAN (reachable once WiFi is up; harmless if still connecting)
+  gApMode = false;
+  registerRoutes();
+  webServer.begin();
 }
 
 static int noiseVal = 184;
@@ -1793,12 +1838,15 @@ void loop() {
 void loop() {
   esp_task_wdt_reset();
   serviceMqtt();
+  webServer.handleClient();                   // always-on status/config server (LAN)
+  if (gApply)   { flushDiscovered(true); delay(300); ESP.restart(); }   // config saved + Apply -> reboot to rejoin
+  if (gFactory) factoryReset();               // never returns
   flushDiscovered(false);
 #ifdef SCREENSHOT
   maybeDumpScreen();
 #endif
   R900 r; int rssi;
-  int res = captureOnce(&r, &rssi, 3000);     // returns within ~3s if idle so MQTT/OLED stay serviced
+  int res = captureOnce(&r, &rssi, 400);      // short idle keeps the web server responsive between bursts
   if (res == 0 || res == 2) chanNoDecode++;   // any non-decoding burst (R900LIKE-failed or continuous)
   if (res == 2) chanContinuous++;             // continuous-carrier specifically
   // interferer bail: if this channel keeps producing bursts that never decode, it's an interferer (not
