@@ -491,7 +491,7 @@ static void publishWatchSwitchDiscovery(uint32_t id) {
     "{\"name\":\"Watched\",\"uniq_id\":\"lora32r900_%u_watch\",\"stat_t\":\"%s/%u/watch/state\","
     "\"cmd_t\":\"%s/%u/watch/set\",\"avty_t\":\"%s\",\"ent_cat\":\"config\",\"ic\":\"mdi:eye\","
     "\"dev\":{\"ids\":[\"lora32r900_%u\"],\"name\":\"Neptune R900 (LoRa32) %u\",\"mf\":\"Neptune\",\"mdl\":\"R900\"}}",
-    id, id, cfgTopic, id, cfgTopic, id, availTopic, id, id);
+    id, cfgTopic, id, cfgTopic, id, availTopic, id, id);
   pubRetained(t, p);
   publishWatchState(id);
 }
@@ -1625,8 +1625,16 @@ void setup() {
 
 #define PRE 700   // samples kept BEFORE the trigger (~2.7ms) so the preamble onset is captured
 
+#define MQTT_DEAD_MS (15UL * 60000UL)  // MQTT down this long -> reboot. The loop WDT can't see this case:
+static uint32_t lastMqttUp = 0;        // the loop keeps running while WiFi auto-reconnect silently never succeeds.
 static void serviceMqtt() {
   mqttEnsure();                        // connect/maintain (publishes birth + reader discovery on connect)
+  // ponytail: blunt reboot instead of a WiFi.reconnect() ladder; costs one band survey (~20s) per recovery.
+  if (mqtt.connected()) lastMqttUp = millis();
+  else if (cfgServer[0] && millis() - lastMqttUp > MQTT_DEAD_MS) {
+    Serial.printf("MQTT down %lus (wifi=%d) -> reboot\n", (millis() - lastMqttUp) / 1000, WiFi.status());
+    delay(150); ESP.restart();
+  }
   if (mqtt.connected()) {
     mqtt.loop();                       // services keepalive PINGs
     if (millis() - lastBeat > 300000) { mqtt.publish(availTopic, "online", true); lastBeat = millis(); }   // 5-min heartbeat
